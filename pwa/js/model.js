@@ -236,6 +236,66 @@ function normalizeAttachment(rawAttachment) {
   };
 }
 
+function normalizeChecklist(rawChecklist) {
+  if (!Array.isArray(rawChecklist)) {
+    return [];
+  }
+  const result = [];
+  for (const entry of rawChecklist) {
+    if (!entry || typeof entry !== 'object') continue;
+    const text = stripControlChars(String(entry.text ?? ''))
+      .replace(/\r\n|\r|\n/g, ' ')
+      .trim();
+    if (!text) continue;
+    const id =
+      typeof entry.id === 'string' && entry.id.trim()
+        ? stripControlChars(entry.id).trim()
+        : generateId();
+    result.push({
+      id,
+      text,
+      done: Boolean(entry.done),
+    });
+  }
+  return result;
+}
+
+function normalizeNoteAttachments(rawAttachments) {
+  if (!Array.isArray(rawAttachments)) {
+    return [];
+  }
+  const result = [];
+  for (const rawAtt of rawAttachments) {
+    const base = normalizeAttachment(rawAtt);
+    if (!base) continue;
+    const id =
+      typeof rawAtt.id === 'string' && rawAtt.id.trim()
+        ? stripControlChars(rawAtt.id).trim()
+        : generateId();
+    result.push({
+      id,
+      ...base,
+    });
+  }
+  return result;
+}
+
+function summarizeChecklist(checklist, maxLen = 120) {
+  if (!Array.isArray(checklist) || checklist.length === 0) {
+    return '';
+  }
+  const total = checklist.length;
+  const doneCount = checklist.filter((entry) => Boolean(entry.done)).length;
+  const preview = checklist
+    .map((entry) => entry.text)
+    .filter(Boolean)
+    .join(', ');
+  if (!preview) {
+    return `Checklist (${doneCount}/${total} done)`;
+  }
+  return truncateClean(`Checklist (${doneCount}/${total} done): ${preview}`, maxLen);
+}
+
 /**
  * Create a normalized `ItemRecord` from a partial object.
  *
@@ -249,7 +309,9 @@ function normalizeAttachment(rawAttachment) {
  *   favourite: boolean,
  *   body: string,
  *   summary: string,
+ *   checklist: Array<{ id: string, text: string, done: boolean }>,
  *   attachment: null | { fileName: string, mimeType: string, size: number, driveFileId: string, extractedText: string },
+ *   attachments: Array<{ id: string, fileName: string, mimeType: string, size: number, driveFileId: string, extractedText: string }>,
  *   createdAt: string,
  *   updatedAt: string,
  *   dirty: boolean,
@@ -266,6 +328,8 @@ export function createItem(partial = {}) {
       : generateId();
   const kind = VALID_KINDS.has(input.kind) ? input.kind : 'note';
   const attachment = normalizeAttachment(input.attachment);
+  const checklist = normalizeChecklist(input.checklist);
+  const attachments = normalizeNoteAttachments(input.attachments);
   const body = stripControlChars(String(input.body ?? ''))
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n');
@@ -280,7 +344,7 @@ export function createItem(partial = {}) {
   if (typeof input.summary === 'string' && input.summary.trim()) {
     summary = extractSummary(input.summary);
   } else if (kind === 'note') {
-    summary = extractSummary(body);
+    summary = extractSummary(body) || summarizeChecklist(checklist);
   } else if (kind === 'pdf') {
     summary = extractSummary(attachment?.extractedText || body) || '(no embedded text)';
   } else if (kind === 'image') {
@@ -301,7 +365,9 @@ export function createItem(partial = {}) {
     favourite,
     body,
     summary,
+    checklist,
     attachment,
+    attachments,
     createdAt,
     updatedAt,
     dirty,

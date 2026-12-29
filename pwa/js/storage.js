@@ -13,6 +13,7 @@ import {
   DEFAULT_FOLDERS,
   VAULT_SCHEMA_VERSION,
   createItem,
+  generateId,
   normalizeFolder,
   normalizeTags,
   stripControlChars,
@@ -75,7 +76,9 @@ function cloneItem(item) {
   return {
     ...item,
     tags: Array.isArray(item.tags) ? [...item.tags] : [],
+    checklist: Array.isArray(item.checklist) ? item.checklist.map((c) => ({ ...c })) : [],
     attachment: item.attachment ? { ...item.attachment } : null,
+    attachments: Array.isArray(item.attachments) ? item.attachments.map((a) => ({ ...a })) : [],
   };
 }
 
@@ -225,6 +228,8 @@ export async function putItem(item) {
 /**
  * Delete an item by `id`, optionally recording a deletion tombstone (including
  * any attached `driveFileId` so Google Drive sync trashes the remote binary).
+ * Also cleans up local blobs and records tombstones for any embedded
+ * `item.attachments`.
  *
  * @param {string} id
  * @param {{ recordTombstone?: boolean }} [options={}]
@@ -235,22 +240,49 @@ export async function deleteItem(id, { recordTombstone = true } = {}) {
   const cleanId = id.trim();
   const existing = await getItem(cleanId);
   const driveFileId = existing?.attachment?.driveFileId || '';
+  const embeddedAttachments = Array.isArray(existing?.attachments) ? existing.attachments : [];
   const deletedAt = new Date().toISOString();
 
   const db = await openVaultDB();
   if (!db) {
     const existed = memoryItems.delete(cleanId);
-    if (recordTombstone && existed) {
-      memoryTombstones.set(cleanId, { id: cleanId, deletedAt, driveFileId });
+    if (existed) {
+      for (const att of embeddedAttachments) {
+        if (att?.id) {
+          memoryBlobs.delete(att.id);
+        }
+        if (recordTombstone && att?.id && att?.driveFileId) {
+          memoryTombstones.set(att.id, {
+            id: att.id,
+            deletedAt,
+            driveFileId: att.driveFileId,
+          });
+        }
+      }
+      if (recordTombstone) {
+        memoryTombstones.set(cleanId, { id: cleanId, deletedAt, driveFileId });
+      }
     }
     return existed;
   }
 
-  const stores = recordTombstone && existing ? [STORE_ITEMS, STORE_TOMBSTONES] : [STORE_ITEMS];
+  const stores = existing ? [STORE_ITEMS, STORE_BLOBS, STORE_TOMBSTONES] : [STORE_ITEMS];
   const tx = db.transaction(stores, 'readwrite');
   tx.objectStore(STORE_ITEMS).delete(cleanId);
-  if (recordTombstone && existing) {
-    tx.objectStore(STORE_TOMBSTONES).put({ id: cleanId, deletedAt, driveFileId });
+  if (existing) {
+    const blobStore = tx.objectStore(STORE_BLOBS);
+    const tombStore = tx.objectStore(STORE_TOMBSTONES);
+    for (const att of embeddedAttachments) {
+      if (att?.id) {
+        blobStore.delete(att.id);
+      }
+      if (recordTombstone && att?.id && att?.driveFileId) {
+        tombStore.put({ id: att.id, deletedAt, driveFileId: att.driveFileId });
+      }
+    }
+    if (recordTombstone) {
+      tombStore.put({ id: cleanId, deletedAt, driveFileId });
+    }
   }
   await transactionDone(tx);
   return Boolean(existing);
@@ -449,6 +481,215 @@ export async function moveOrRenameItem(id, { title, folder, tags } = {}) {
   });
 }
 
+/**
+ * Toggle a checklist item's `done` flag inside a note, bumping `updatedAt` and
+ * marking `dirty: true`.
+ *
+ * @param {string} itemId
+ * @param {string} checkId
+ * @returns {Promise<ReturnType<typeof createItem> | null>}
+ */
+export async function toggleChecklistItem(itemId, checkId) {
+  const existing = await getItem(itemId);
+  if (!existing) {
+    return null;
+  }
+  const cleanCheckId = typeof checkId === 'string' ? checkId.trim() : '';
+  if (!cleanCheckId) {
+    return null;
+  }
+  let matched = false;
+  const nextChecklist = (existing.checklist || []).map((entry) => {
+    if (entry.id === cleanCheckId) {
+      matched = true;
+      return { ...entry, done: !entry.done };
+    }
+    return entry;
+  });
+  if (!matched) {
+    return null;
+  }
+
+  return putItem({
+    ...existing,
+    checklist: nextChecklist,
+    summary: existing.body.trim() ? existing.summary : '',
+    updatedAt: new Date().toISOString(),
+    dirty: true,
+  });
+}
+
+/**
+ * Append a new unchecked checklist entry to an item, bumping `updatedAt` and
+ * marking `dirty: true`.
+ *
+ * @param {string} itemId
+ * @param {string} text
+ * @returns {Promise<ReturnType<typeof createItem> | null>}
+ */
+export async function addChecklistItem(itemId, text) {
+  const existing = await getItem(itemId);
+  if (!existing) {
+    return null;
+  }
+  const cleanText = stripControlChars(String(text ?? ''))
+    .replace(/\r\n|\r|\n/g, ' ')
+    .trim();
+  if (!cleanText) {
+    return null;
+  }
+
+  const nextChecklist = [
+    ...(existing.checklist || []),
+    { id: generateId(), text: cleanText, done: false },
+  ];
+
+  return putItem({
+    ...existing,
+    checklist: nextChecklist,
+    summary: existing.body.trim() ? existing.summary : '',
+    updatedAt: new Date().toISOString(),
+    dirty: true,
+  });
+}
+
+/**
+ * Remove a checklist entry by `checkId` from an item, bumping `updatedAt` and
+ * marking `dirty: true`.
+ *
+ * @param {string} itemId
+ * @param {string} checkId
+ * @returns {Promise<ReturnType<typeof createItem> | null>}
+ */
+export async function removeChecklistItem(itemId, checkId) {
+  const existing = await getItem(itemId);
+  if (!existing) {
+    return null;
+  }
+  const cleanCheckId = typeof checkId === 'string' ? checkId.trim() : '';
+  if (!cleanCheckId) {
+    return null;
+  }
+  const currentChecklist = existing.checklist || [];
+  const nextChecklist = currentChecklist.filter((entry) => entry.id !== cleanCheckId);
+  if (nextChecklist.length === currentChecklist.length) {
+    return null;
+  }
+
+  return putItem({
+    ...existing,
+    checklist: nextChecklist,
+    summary: existing.body.trim() ? existing.summary : '',
+    updatedAt: new Date().toISOString(),
+    dirty: true,
+  });
+}
+
+/**
+ * Attach a binary PDF/image directly inside a note, storing its blob under the
+ * new attachment's `id`, bumping `updatedAt`, and marking `dirty: true`.
+ *
+ * @param {string} itemId
+ * @param {{ fileName?: string, mimeType?: string, size?: number, extractedText?: string }} meta
+ * @param {Blob | ArrayBuffer | Uint8Array} blob
+ * @returns {Promise<{ item: ReturnType<typeof createItem>, attachment: { id: string, fileName: string, mimeType: string, size: number, driveFileId: string, extractedText: string } }>}
+ */
+export async function addNoteAttachment(
+  itemId,
+  { fileName = '', mimeType = '', size, extractedText = '' } = {},
+  blob
+) {
+  const existing = await getItem(itemId);
+  if (!existing) {
+    throw new Error(`Item not found: ${itemId}`);
+  }
+
+  const resolvedMime =
+    (typeof mimeType === 'string' && mimeType.trim()) ||
+    (blob instanceof Blob && blob.type) ||
+    'application/octet-stream';
+  const normalizedBlob =
+    blob instanceof Blob
+      ? blob.type
+        ? blob
+        : new Blob([blob], { type: resolvedMime })
+      : new Blob([blob], { type: resolvedMime });
+
+  const parsedSize = Number(size);
+  const resolvedSize =
+    Number.isFinite(parsedSize) && parsedSize >= 0 ? parsedSize : normalizedBlob.size;
+
+  const att = {
+    id: generateId(),
+    fileName: stripControlChars(String(fileName ?? '')).trim() || 'attachment',
+    mimeType: resolvedMime,
+    size: resolvedSize,
+    driveFileId: '',
+    extractedText: stripControlChars(String(extractedText ?? ''))
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n'),
+  };
+
+  await putBlob(att.id, normalizedBlob);
+
+  const updatedItem = await putItem({
+    ...existing,
+    attachments: [...(existing.attachments || []), att],
+    updatedAt: new Date().toISOString(),
+    dirty: true,
+  });
+  const storedAttachment =
+    updatedItem.attachments.find((entry) => entry.id === att.id) || { ...att };
+
+  return { item: updatedItem, attachment: storedAttachment };
+}
+
+/**
+ * Remove an embedded attachment from a note, deleting its local blob and
+ * optionally recording a Drive tombstone if it was previously synced.
+ *
+ * @param {string} itemId
+ * @param {string} attachmentId
+ * @param {{ recordTombstone?: boolean }} [options={}]
+ * @returns {Promise<ReturnType<typeof createItem> | null>}
+ */
+export async function removeNoteAttachment(
+  itemId,
+  attachmentId,
+  { recordTombstone = true } = {}
+) {
+  const existing = await getItem(itemId);
+  if (!existing) {
+    return null;
+  }
+  const cleanAttId = typeof attachmentId === 'string' ? attachmentId.trim() : '';
+  if (!cleanAttId) {
+    return null;
+  }
+  const currentAttachments = existing.attachments || [];
+  const target = currentAttachments.find((entry) => entry.id === cleanAttId);
+  if (!target) {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  await deleteBlob(target.id);
+  if (recordTombstone && target.driveFileId) {
+    await putTombstone({
+      id: target.id,
+      deletedAt: nowIso,
+      driveFileId: target.driveFileId,
+    });
+  }
+
+  return putItem({
+    ...existing,
+    attachments: currentAttachments.filter((entry) => entry.id !== cleanAttId),
+    updatedAt: nowIso,
+    dirty: true,
+  });
+}
+
 function buildStarterItems(nowIso) {
   return [
     {
@@ -512,14 +753,14 @@ function buildStarterItems(nowIso) {
       body: [
         'Arrive at London St Pancras International at least 60 minutes before departure.',
         '',
-        'Essentials:',
-        '- Valid travel photo ID and digital rail ticket',
-        '- EU Type C plug adapter and USB-C cable',
-        '- Refillable water bottle (empty before security if required)',
-        '- Compact umbrella and layered jacket',
-        '',
         'Tip: Download offline station maps before boarding so directions work immediately on arrival.',
       ].join('\n'),
+      checklist: [
+        { id: 'chk-eurostar-1', text: 'UK-to-EU plug adapter', done: true },
+        { id: 'chk-eurostar-2', text: 'Boarding pass', done: false },
+        { id: 'chk-eurostar-3', text: 'Refillable water bottle', done: false },
+        { id: 'chk-eurostar-4', text: 'Check departure platform', done: false },
+      ],
       createdAt: nowIso,
       updatedAt: nowIso,
       dirty: false,

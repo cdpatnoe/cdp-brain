@@ -21,6 +21,11 @@ import {
   deleteBlob,
   toggleFavourite,
   moveOrRenameItem,
+  toggleChecklistItem,
+  addChecklistItem,
+  removeChecklistItem,
+  addNoteAttachment,
+  removeNoteAttachment,
   seedStarterVaultIfEmpty,
   loadSettings,
   saveSettings,
@@ -64,6 +69,8 @@ const state = {
   lastDialogTrigger: null,
   searchTimer: null,
   activeObjectUrls: [],
+  attachmentObjectUrls: [],
+  attachmentRenderSeq: 0,
   settings: loadSettings(),
 };
 
@@ -82,9 +89,13 @@ const els = {
   tagFilter: document.getElementById("tag-filter"),
   favFilterBtn: document.getElementById("fav-filter-btn"),
   liveStatus: document.getElementById("live-status"),
+  favStrip: document.getElementById("fav-strip"),
+  favStripList: document.getElementById("fav-strip-list"),
+  resultsHeading: document.getElementById("results-heading"),
   docCount: document.getElementById("doc-count"),
   docList: document.getElementById("doc-list"),
   docListEmpty: document.getElementById("doc-list-empty"),
+  backToListBtn: document.getElementById("back-to-list-btn"),
   readerHeading: document.getElementById("reader-heading"),
   docMeta: document.getElementById("doc-meta"),
   readerActions: document.getElementById("reader-actions"),
@@ -98,6 +109,22 @@ const els = {
   readerContent: document.getElementById("reader-content"),
   docReadView: document.getElementById("doc-read-view"),
   docTextBody: document.getElementById("doc-text-body"),
+  // Interactive checklists
+  docChecklistSection: document.getElementById("doc-checklist-section"),
+  checklistProgressPill: document.getElementById("checklist-progress-pill"),
+  checklistItems: document.getElementById("checklist-items"),
+  addChecklistForm: document.getElementById("add-checklist-form"),
+  addChecklistInput: document.getElementById("add-checklist-input"),
+  addChecklistBtn: document.getElementById("add-checklist-btn"),
+  // Inline note attachments
+  docAttachmentsSection: document.getElementById("doc-attachments-section"),
+  noteAttachmentsCount: document.getElementById("note-attachments-count"),
+  noteAttachPrivacyAlert: document.getElementById("note-attach-privacy-alert"),
+  noteAttachPrivacyList: document.getElementById("note-attach-privacy-list"),
+  noteAttachmentsEmpty: document.getElementById("note-attachments-empty"),
+  noteAttachmentsList: document.getElementById("note-attachments-list"),
+  noteAttachInput: document.getElementById("note-attach-input"),
+  // Standalone PDF / image viewers
   docPdfView: document.getElementById("doc-pdf-view"),
   openPdfLink: document.getElementById("open-pdf-link"),
   downloadPdfLink: document.getElementById("download-pdf-link"),
@@ -110,6 +137,7 @@ const els = {
   downloadImageLink: document.getElementById("download-image-link"),
   docImage: document.getElementById("doc-image"),
   docImageCaption: document.getElementById("doc-image-caption"),
+  // Editor
   docEditView: document.getElementById("doc-edit-view"),
   editForm: document.getElementById("edit-form"),
   editTagsInput: document.getElementById("edit-tags-input"),
@@ -120,6 +148,12 @@ const els = {
   editError: document.getElementById("edit-error"),
   saveNoteBtn: document.getElementById("save-note-btn"),
   cancelEditBtn: document.getElementById("cancel-edit-btn"),
+  // Sticky mobile bottom bar
+  mobileBottomBar: document.getElementById("mobile-bottom-bar"),
+  mobAllBtn: document.getElementById("mob-all-btn"),
+  mobFavBtn: document.getElementById("mob-fav-btn"),
+  mobNewBtn: document.getElementById("mob-new-btn"),
+  mobSyncBtn: document.getElementById("mob-sync-btn"),
   // New Note dialog
   newNoteDialog: document.getElementById("new-note-dialog"),
   closeNewNoteBtn: document.getElementById("close-new-note-btn"),
@@ -327,15 +361,55 @@ function mergeTags(explicitRaw, bodyText = "") {
   return normalizeTags([...explicit, ...inline]);
 }
 
+function isMobileViewport() {
+  return window.matchMedia("(max-width: 899px)").matches;
+}
+
+function getScrollBehavior() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+}
+
+function formatFileSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isImageAttachment(att) {
+  const mime = String(att?.mimeType || "").toLowerCase();
+  if (mime.startsWith("image/")) return true;
+  return IMAGE_FORMATS.has(getFileExtension(att?.fileName || ""));
+}
+
+function isPdfAttachment(att) {
+  const mime = String(att?.mimeType || "").toLowerCase();
+  if (mime === "application/pdf") return true;
+  return getFileExtension(att?.fileName || "") === ".pdf";
+}
+
 function formatNoteForTxtDownload(item) {
+  const parts = [];
   const body = String(item?.body || "");
+  if (body) parts.push(body);
+
+  const checklist = Array.isArray(item?.checklist) ? item.checklist : [];
+  if (checklist.length > 0) {
+    const lines = checklist.map((entry) => `${entry.done ? "[x]" : "[ ]"} ${entry.text || ""}`);
+    parts.push(lines.join("\n"));
+  }
+
   const tags = Array.isArray(item?.tags) ? item.tags : [];
-  if (tags.length === 0) return body;
-  const inlineLower = new Set(extractInlineTags(body).map((t) => t.toLowerCase()));
-  const missing = tags.filter((t) => t && !inlineLower.has(t.toLowerCase()));
-  if (missing.length === 0) return body;
-  const tagLine = missing.map((t) => `#${t}`).join(" ");
-  return body ? `${body}\n\n${tagLine}` : tagLine;
+  if (tags.length > 0) {
+    const inlineLower = new Set(extractInlineTags(body).map((t) => t.toLowerCase()));
+    const missing = tags.filter((t) => t && !inlineLower.has(t.toLowerCase()));
+    if (missing.length > 0) {
+      parts.push(missing.map((t) => `#${t}`).join(" "));
+    }
+  }
+
+  return parts.join("\n\n");
 }
 
 function createStarSvg(size = 13, filled = true) {
@@ -375,9 +449,26 @@ function revokeActiveObjectUrls() {
   }
 }
 
+function revokeAttachmentObjectUrls() {
+  while (state.attachmentObjectUrls.length > 0) {
+    const url = state.attachmentObjectUrls.pop();
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore revoke errors
+    }
+  }
+}
+
 function createTrackedObjectUrl(blob) {
   const url = URL.createObjectURL(blob);
   state.activeObjectUrls.push(url);
+  return url;
+}
+
+function createAttachmentObjectUrl(blob) {
+  const url = URL.createObjectURL(blob);
+  state.attachmentObjectUrls.push(url);
   return url;
 }
 
@@ -471,6 +562,9 @@ function updateConnectionStatus() {
 
   els.syncBtn.hidden = !connected;
   els.syncBtn.disabled = !online || state.isSyncing;
+  if (els.mobSyncBtn) {
+    els.mobSyncBtn.disabled = state.isSyncing;
+  }
 
   // Sync Settings dialog Drive state
   els.connectDriveBtn.hidden = connected;
@@ -514,8 +608,13 @@ function updateOriginGuide() {
 // ---- Filters, Folders, Tags & Favourites ----
 
 function syncFavFilterButton() {
-  if (!els.favFilterBtn) return;
-  els.favFilterBtn.setAttribute("aria-pressed", state.favouritesOnly ? "true" : "false");
+  const pressed = state.favouritesOnly ? "true" : "false";
+  if (els.favFilterBtn) {
+    els.favFilterBtn.setAttribute("aria-pressed", pressed);
+  }
+  if (els.mobFavBtn) {
+    els.mobFavBtn.setAttribute("aria-pressed", pressed);
+  }
 }
 
 function syncFavButton(item) {
@@ -523,6 +622,39 @@ function syncFavButton(item) {
   const isFav = Boolean(item?.favourite);
   els.favBtn.setAttribute("aria-pressed", isFav ? "true" : "false");
   els.favBtnLabel.textContent = isFav ? "Favourited" : "Favourite";
+}
+
+function renderFavStrip() {
+  if (!els.favStrip || !els.favStripList) return;
+  const favItems = state.items
+    .filter((item) => Boolean(item.favourite))
+    .sort((a, b) => String(a.title || "").localeCompare(String(b.title || "")));
+
+  els.favStripList.textContent = "";
+  if (favItems.length === 0) {
+    els.favStrip.hidden = true;
+    return;
+  }
+
+  els.favStrip.hidden = false;
+  for (const item of favItems) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "fav-chip";
+    chip.dataset.id = item.id;
+    if (state.selectedId === item.id) {
+      chip.setAttribute("aria-current", "true");
+    }
+    chip.appendChild(createStarSvg(15, true));
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "fav-chip-title";
+    titleSpan.textContent = item.title || item.attachment?.fileName || "Untitled";
+    chip.appendChild(titleSpan);
+    chip.addEventListener("click", () => {
+      openItem(item.id, { announceOpen: true, scrollToReaderOnMobile: true });
+    });
+    els.favStripList.appendChild(chip);
+  }
 }
 
 function rebuildMetadataLists() {
@@ -557,9 +689,10 @@ function rebuildMetadataLists() {
   const dirtyCount = state.items.filter((i) => i.dirty).length;
   const unsyncedSuffix = dirtyCount > 0 ? ` • ${dirtyCount} unsynced` : "";
   els.vaultSubtitle.textContent =
-    `${total} offline ${total === 1 ? "item" : "items"}${unsyncedSuffix} • Notes, PDFs & images`;
+    `${total} offline ${total === 1 ? "item" : "items"}${unsyncedSuffix}`;
 
   populateFilterSelects();
+  renderFavStrip();
 }
 
 function populateFolderSelect(selectEl) {
@@ -679,6 +812,22 @@ function renderDocumentList() {
     kindBadge.textContent = getItemKindLabel(item);
     metaRow.appendChild(kindBadge);
 
+    if (Array.isArray(item.checklist) && item.checklist.length > 0) {
+      const doneCount = item.checklist.filter((c) => c.done).length;
+      const checkBadge = document.createElement("span");
+      checkBadge.className = "meta-badge";
+      checkBadge.textContent = `${doneCount}/${item.checklist.length} done`;
+      metaRow.appendChild(checkBadge);
+    }
+
+    if (Array.isArray(item.attachments) && item.attachments.length > 0) {
+      const attBadge = document.createElement("span");
+      attBadge.className = "meta-badge";
+      const n = item.attachments.length;
+      attBadge.textContent = `${n} ${n === 1 ? "file" : "files"}`;
+      metaRow.appendChild(attBadge);
+    }
+
     const updatedShort = formatShortDate(item.updatedAt);
     if (updatedShort) {
       const dateSpan = document.createElement("span");
@@ -710,6 +859,399 @@ function renderDocumentList() {
 
     li.appendChild(btn);
     els.docList.appendChild(li);
+  }
+}
+
+// ---- Interactive Checklists inside Notes ----
+
+function renderChecklist(item) {
+  if (!els.docChecklistSection) return;
+  if (!isNoteItem(item)) {
+    els.docChecklistSection.hidden = true;
+    els.checklistItems.textContent = "";
+    els.checklistProgressPill.hidden = true;
+    return;
+  }
+
+  els.docChecklistSection.hidden = false;
+  const list = Array.isArray(item.checklist) ? item.checklist : [];
+  const total = list.length;
+  const doneCount = list.filter((c) => Boolean(c.done)).length;
+
+  if (total > 0) {
+    els.checklistProgressPill.textContent = `${doneCount} of ${total} done`;
+    els.checklistProgressPill.hidden = false;
+  } else {
+    els.checklistProgressPill.textContent = "";
+    els.checklistProgressPill.hidden = true;
+  }
+
+  els.checklistItems.textContent = "";
+  list.forEach((entry, idx) => {
+    const li = document.createElement("li");
+    li.className = entry.done ? "checklist-row is-done" : "checklist-row";
+
+    const label = document.createElement("label");
+    label.className = "checklist-item-label";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "checklist-checkbox";
+    checkbox.checked = Boolean(entry.done);
+    checkbox.dataset.checkId = entry.id;
+    checkbox.addEventListener("change", () => {
+      handleToggleChecklist(item.id, entry.id, entry.text);
+    });
+
+    const textSpan = document.createElement("span");
+    textSpan.className = "checklist-item-text";
+    textSpan.textContent = entry.text;
+
+    label.appendChild(checkbox);
+    label.appendChild(textSpan);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn btn-ghost btn-checklist-remove";
+    removeBtn.setAttribute("aria-label", `Remove ${entry.text}`);
+    removeBtn.textContent = "Remove";
+    removeBtn.addEventListener("click", () => {
+      handleRemoveChecklist(item.id, entry.id, entry.text, idx);
+    });
+
+    li.appendChild(label);
+    li.appendChild(removeBtn);
+    els.checklistItems.appendChild(li);
+  });
+}
+
+async function handleToggleChecklist(itemId, checkId, entryText) {
+  try {
+    const updated = await toggleChecklistItem(itemId, checkId);
+    if (!updated) return;
+    state.currentItem = updated;
+    await reloadVault({ announceResults: false });
+    renderReaderMeta(updated);
+    renderChecklist(updated);
+
+    const checkboxes = els.checklistItems.querySelectorAll("input.checklist-checkbox");
+    for (const cb of checkboxes) {
+      if (cb.dataset.checkId === checkId) {
+        cb.focus();
+        break;
+      }
+    }
+
+    const list = Array.isArray(updated.checklist) ? updated.checklist : [];
+    const toggled = list.find((c) => c.id === checkId);
+    const doneCount = list.filter((c) => c.done).length;
+    const statusWord = toggled?.done ? "done" : "not done";
+    announce(`Marked "${entryText}" ${statusWord} (${doneCount} of ${list.length} done)`);
+  } catch (err) {
+    announce(`Could not update checklist item: ${err.message}`);
+  }
+}
+
+async function handleAddChecklist(event) {
+  event.preventDefault();
+  if (!state.currentItem || !isNoteItem(state.currentItem)) return;
+  const text = els.addChecklistInput.value.trim();
+  if (!text) {
+    els.addChecklistInput.focus();
+    announce("Enter text for the checklist item.");
+    return;
+  }
+
+  els.addChecklistBtn.disabled = true;
+  try {
+    const updated = await addChecklistItem(state.currentItem.id, text);
+    if (!updated) return;
+    els.addChecklistInput.value = "";
+    state.currentItem = updated;
+    await reloadVault({ announceResults: false });
+    renderReaderMeta(updated);
+    renderChecklist(updated);
+    els.addChecklistInput.focus();
+
+    const list = Array.isArray(updated.checklist) ? updated.checklist : [];
+    const doneCount = list.filter((c) => c.done).length;
+    announce(`Added checklist item "${text}" (${doneCount} of ${list.length} done)`);
+  } catch (err) {
+    announce(`Could not add checklist item: ${err.message}`);
+  } finally {
+    els.addChecklistBtn.disabled = false;
+  }
+}
+
+async function handleRemoveChecklist(itemId, checkId, entryText, removedIndex) {
+  try {
+    const updated = await removeChecklistItem(itemId, checkId);
+    if (!updated) return;
+    state.currentItem = updated;
+    await reloadVault({ announceResults: false });
+    renderReaderMeta(updated);
+    renderChecklist(updated);
+
+    const remaining = els.checklistItems.querySelectorAll("input.checklist-checkbox");
+    if (remaining.length > 0) {
+      const nextIdx = Math.min(removedIndex, remaining.length - 1);
+      remaining[nextIdx].focus();
+    } else {
+      els.addChecklistInput.focus();
+    }
+
+    announce(`Removed checklist item "${entryText}"`);
+  } catch (err) {
+    announce(`Could not remove checklist item: ${err.message}`);
+  }
+}
+
+// ---- Inline Note Attachments (PDFs & Photos inside Notes) ----
+
+function resetNoteAttachPrivacyBanner() {
+  if (!els.noteAttachPrivacyAlert) return;
+  els.noteAttachPrivacyAlert.hidden = true;
+  els.noteAttachPrivacyList.textContent = "";
+}
+
+async function renderNoteAttachments(item) {
+  if (!els.docAttachmentsSection) return;
+  const seq = ++state.attachmentRenderSeq;
+  revokeAttachmentObjectUrls();
+
+  if (!isNoteItem(item)) {
+    els.docAttachmentsSection.hidden = true;
+    els.noteAttachmentsList.textContent = "";
+    els.noteAttachmentsCount.hidden = true;
+    els.noteAttachmentsEmpty.hidden = true;
+    resetNoteAttachPrivacyBanner();
+    return;
+  }
+
+  els.docAttachmentsSection.hidden = false;
+  const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+  if (attachments.length > 0) {
+    els.noteAttachmentsCount.textContent =
+      `${attachments.length} ${attachments.length === 1 ? "file" : "files"}`;
+    els.noteAttachmentsCount.hidden = false;
+    els.noteAttachmentsEmpty.hidden = true;
+  } else {
+    els.noteAttachmentsCount.textContent = "";
+    els.noteAttachmentsCount.hidden = true;
+    els.noteAttachmentsEmpty.hidden = false;
+  }
+
+  els.noteAttachmentsList.textContent = "";
+  if (attachments.length === 0) return;
+
+  const loaded = await Promise.all(
+    attachments.map(async (att) => {
+      const rawBlob = await getBlob(att.id).catch(() => null);
+      const blob = rawBlob instanceof Blob ? rawBlob : rawBlob?.blob || null;
+      return { att, blob };
+    })
+  );
+
+  // Abort if user switched notes while loading blobs
+  if (seq !== state.attachmentRenderSeq || state.currentItem?.id !== item.id) {
+    return;
+  }
+
+  for (const { att, blob } of loaded) {
+    const fileName = att.fileName || "Attachment";
+    const li = document.createElement("li");
+    li.className = "note-attachment-card";
+
+    const topRow = document.createElement("div");
+    topRow.className = "note-attachment-top";
+
+    const blobUrl = blob ? createAttachmentObjectUrl(blob) : "";
+    const isImg = isImageAttachment(att);
+    const isPdf = isPdfAttachment(att);
+
+    if (isImg && blobUrl) {
+      const thumb = document.createElement("img");
+      thumb.className = "note-attachment-thumb";
+      thumb.src = blobUrl;
+      thumb.alt = fileName;
+      topRow.appendChild(thumb);
+    }
+
+    const info = document.createElement("div");
+    info.className = "note-attachment-info";
+
+    const nameEl = document.createElement("div");
+    nameEl.className = "note-attachment-name";
+    nameEl.textContent = fileName;
+    info.appendChild(nameEl);
+
+    const meta = document.createElement("div");
+    meta.className = "note-attachment-meta";
+
+    const typeBadge = document.createElement("span");
+    typeBadge.className = "meta-badge";
+    typeBadge.textContent = isPdf ? "PDF" : isImg ? "Image" : "File";
+    meta.appendChild(typeBadge);
+
+    const sizeStr = formatFileSize(att.size || blob?.size || 0);
+    if (sizeStr) {
+      const sizeSpan = document.createElement("span");
+      sizeSpan.textContent = sizeStr;
+      meta.appendChild(sizeSpan);
+    }
+
+    if (!blob) {
+      const missingSpan = document.createElement("span");
+      missingSpan.textContent = "Not cached locally — sync to download";
+      meta.appendChild(missingSpan);
+    }
+
+    info.appendChild(meta);
+    topRow.appendChild(info);
+    li.appendChild(topRow);
+
+    const actions = document.createElement("div");
+    actions.className = "note-attachment-actions";
+
+    if (blobUrl) {
+      const openLink = document.createElement("a");
+      openLink.className = "btn btn-secondary";
+      openLink.href = blobUrl;
+      openLink.target = "_blank";
+      openLink.rel = "noopener noreferrer";
+      openLink.setAttribute("aria-label", `Open ${fileName}`);
+      openLink.textContent = "Open";
+      actions.appendChild(openLink);
+
+      const dlLink = document.createElement("a");
+      dlLink.className = "btn btn-secondary";
+      dlLink.href = blobUrl;
+      dlLink.download = fileName;
+      dlLink.setAttribute("aria-label", `Download ${fileName}`);
+      dlLink.textContent = "Download";
+      actions.appendChild(dlLink);
+    }
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn btn-ghost";
+    removeBtn.setAttribute("aria-label", `Remove ${fileName}`);
+    removeBtn.textContent = "Remove";
+    removeBtn.addEventListener("click", () => {
+      handleRemoveNoteAttachment(item.id, att);
+    });
+    actions.appendChild(removeBtn);
+
+    li.appendChild(actions);
+
+    const extracted = String(att.extractedText || "").trim();
+    if (isPdf && extracted) {
+      const details = document.createElement("details");
+      details.className = "attachment-text-details";
+
+      const summary = document.createElement("summary");
+      summary.className = "attachment-text-summary";
+      summary.textContent = `Extracted text preview (${fileName})`;
+
+      const textBody = document.createElement("div");
+      textBody.className = "plain-text-view attachment-text-body";
+      textBody.textContent = extracted;
+
+      details.appendChild(summary);
+      details.appendChild(textBody);
+      li.appendChild(details);
+    }
+
+    els.noteAttachmentsList.appendChild(li);
+  }
+}
+
+async function handleAttachFilesToNote(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0 || !state.currentItem || !isNoteItem(state.currentItem)) return;
+
+  const itemId = state.currentItem.id;
+  const itemTitle = state.currentItem.title || "note";
+  resetNoteAttachPrivacyBanner();
+
+  let attachedCount = 0;
+  let latestItem = state.currentItem;
+  const allFindings = [];
+
+  try {
+    for (const file of files) {
+      const ext = getFileExtension(file.name);
+      const isPdf = ext === ".pdf" || file.type === "application/pdf";
+      const isImg = IMAGE_FORMATS.has(ext) || file.type.startsWith("image/");
+      if (!isPdf && !isImg) continue;
+
+      let extractedText = "";
+      if (isPdf) {
+        const buffer = await file.arrayBuffer();
+        extractedText = await extractPdfTextFromBuffer(buffer).catch(() => "");
+      }
+
+      const findings = scanSensitive(extractedText, file.name);
+      if (findings.length > 0) {
+        allFindings.push(...findings);
+      }
+
+      const res = await addNoteAttachment(
+        itemId,
+        {
+          fileName: file.name || (isPdf ? "attachment.pdf" : "photo.png"),
+          mimeType: file.type || (isPdf ? "application/pdf" : "image/png"),
+          size: Number(file.size || 0),
+          extractedText,
+        },
+        file
+      );
+      if (res?.item) {
+        latestItem = res.item;
+        attachedCount += 1;
+      }
+    }
+
+    if (attachedCount > 0) {
+      state.currentItem = latestItem;
+      await reloadVault({ announceResults: false });
+      renderReaderMeta(latestItem);
+      await renderNoteAttachments(latestItem);
+
+      if (allFindings.length > 0) {
+        renderPrivacyFindings(els.noteAttachPrivacyList, allFindings);
+        els.noteAttachPrivacyAlert.hidden = false;
+      }
+
+      const noun = attachedCount === 1 ? "file" : "files";
+      const warnSuffix =
+        allFindings.length > 0
+          ? " — privacy check flagged potential patterns (Drive sync will skip until reviewed)"
+          : "";
+      announce(`Attached ${attachedCount} ${noun} to ${itemTitle}${warnSuffix}`);
+    } else {
+      announce("Choose PDF or image files to attach to this note.");
+    }
+  } catch (err) {
+    announce(`Could not attach file: ${err.message}`);
+  }
+}
+
+async function handleRemoveNoteAttachment(itemId, att) {
+  const fileName = att?.fileName || "attachment";
+  try {
+    if (att?.driveFileId && isDriveConnected() && navigator.onLine !== false) {
+      await trashDriveFileNow(att.driveFileId).catch(() => false);
+    }
+    const updated = await removeNoteAttachment(itemId, att.id, { recordTombstone: true });
+    if (!updated) return;
+    state.currentItem = updated;
+    await reloadVault({ announceResults: false });
+    renderReaderMeta(updated);
+    await renderNoteAttachments(updated);
+    announce(`Removed attachment ${fileName}`);
+  } catch (err) {
+    announce(`Could not remove attachment: ${err.message}`);
   }
 }
 
@@ -756,6 +1298,7 @@ function enterEditMode() {
 
 function clearReaderView() {
   revokeActiveObjectUrls();
+  revokeAttachmentObjectUrls();
   state.currentItem = null;
   state.selectedId = null;
   exitEditMode();
@@ -767,8 +1310,12 @@ function clearReaderView() {
   els.readerActions.hidden = true;
   els.favBtn.hidden = true;
   syncFavButton(null);
+  els.docChecklistSection.hidden = true;
+  els.docAttachmentsSection.hidden = true;
+  resetNoteAttachPrivacyBanner();
   els.readerEmpty.hidden = false;
   els.readerContent.hidden = true;
+  renderFavStrip();
 }
 
 function renderReaderMeta(item) {
@@ -821,6 +1368,8 @@ function renderReaderMeta(item) {
 
 async function renderItemView(item) {
   revokeActiveObjectUrls();
+  revokeAttachmentObjectUrls();
+  resetNoteAttachPrivacyBanner();
   state.currentItem = item;
   state.selectedId = item.id;
   exitEditMode();
@@ -840,6 +1389,8 @@ async function renderItemView(item) {
   // Reset all viewer panes
   els.docTextBody.hidden = true;
   els.docTextBody.textContent = "";
+  els.docChecklistSection.hidden = true;
+  els.docAttachmentsSection.hidden = true;
   els.docPdfView.hidden = true;
   els.docPdfFrame.src = "about:blank";
   els.pdfFrameWrap.hidden = true;
@@ -863,8 +1414,16 @@ async function renderItemView(item) {
   els.deleteDocBtn.hidden = false;
 
   if (editable) {
-    els.docTextBody.hidden = false;
-    els.docTextBody.textContent = item.body || "";
+    const bodyText = item.body || "";
+    if (bodyText.trim()) {
+      els.docTextBody.hidden = false;
+      els.docTextBody.textContent = bodyText;
+    } else {
+      els.docTextBody.hidden = true;
+      els.docTextBody.textContent = "";
+    }
+    renderChecklist(item);
+    await renderNoteAttachments(item);
   } else if (isPdfItem(item)) {
     els.docPdfView.hidden = false;
     const rawBlob = await getBlob(item.id).catch(() => null);
@@ -925,6 +1484,7 @@ async function renderItemView(item) {
   }
 
   renderDocumentList();
+  renderFavStrip();
 }
 
 // ---- Vault Loading, Search & Item Operations ----
@@ -971,7 +1531,7 @@ function runSearch({ announceResults = true, autoSelectFirst = false } = {}) {
   }
 }
 
-async function openItem(id, { announceOpen = true } = {}) {
+async function openItem(id, { announceOpen = true, scrollToReaderOnMobile = false } = {}) {
   try {
     const item = (await getItem(id)) || state.items.find((i) => i.id === id);
     if (!item) {
@@ -979,6 +1539,10 @@ async function openItem(id, { announceOpen = true } = {}) {
       return;
     }
     await renderItemView(item);
+    if (scrollToReaderOnMobile && isMobileViewport() && els.readerHeading) {
+      els.readerHeading.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
+      els.readerHeading.focus({ preventScroll: true });
+    }
     if (announceOpen) {
       announce(`Opened ${item.title || item.attachment?.fileName || "Untitled"}`);
     }
@@ -1000,6 +1564,7 @@ async function handleToggleFavourite() {
     renderReaderMeta(updated);
     syncFavButton(updated);
     renderDocumentList();
+    renderFavStrip();
     const label = updated.title || updated.attachment?.fileName || "item";
     announce(
       updated.favourite
@@ -1045,7 +1610,7 @@ async function saveCurrentNote(event) {
       kind: "note",
       body: newText,
       tags: mergedTags,
-      summary: extractSummary(newText),
+      summary: newText.trim() ? extractSummary(newText) : "",
       updatedAt: new Date().toISOString(),
       dirty: true,
     });
@@ -1187,8 +1752,13 @@ function openDeleteDocDialog() {
   const label = item.title || item.attachment?.fileName || "Untitled";
   els.deleteDocSummary.textContent = `Remove "${label}" from your local offline vault?`;
 
+  const hasEmbeddedDriveAtt =
+    Array.isArray(item.attachments) && item.attachments.some((att) => Boolean(att?.driveFileId));
   const showDriveOption = Boolean(
-    item.attachment?.driveFileId || item.source === "drive" || isDriveConnected()
+    item.attachment?.driveFileId ||
+      hasEmbeddedDriveAtt ||
+      item.source === "drive" ||
+      isDriveConnected()
   );
   els.deleteDriveTrashWrap.hidden = !showDriveOption;
   els.deleteDriveTrashCheckbox.checked = showDriveOption;
@@ -1220,17 +1790,30 @@ async function handleConfirmDeleteDocument(event) {
   els.confirmDeleteDocBtn.disabled = true;
   try {
     let trashedNow = false;
-    const attachmentDriveId = item.attachment?.driveFileId || "";
+    const driveIdsToTrash = [];
+    if (item.attachment?.driveFileId) {
+      driveIdsToTrash.push(item.attachment.driveFileId);
+    }
+    if (Array.isArray(item.attachments)) {
+      for (const att of item.attachments) {
+        if (att?.driveFileId) driveIdsToTrash.push(att.driveFileId);
+      }
+    }
+
     if (
       wantsDriveSync &&
-      attachmentDriveId &&
+      driveIdsToTrash.length > 0 &&
       isDriveConnected() &&
       navigator.onLine !== false
     ) {
-      try {
-        trashedNow = Boolean(await trashDriveFileNow(attachmentDriveId));
-      } catch {
-        trashedNow = false;
+      for (const driveId of driveIdsToTrash) {
+        try {
+          if (await trashDriveFileNow(driveId)) {
+            trashedNow = true;
+          }
+        } catch {
+          // Fallback to tombstone sync on next run
+        }
       }
     }
 
@@ -1242,7 +1825,7 @@ async function handleConfirmDeleteDocument(event) {
       driveSuffix = " and moved attachment to Google Drive Trash";
     } else if (
       wantsDriveSync &&
-      (attachmentDriveId || item.source === "drive" || isDriveConnected())
+      (driveIdsToTrash.length > 0 || item.source === "drive" || isDriveConnected())
     ) {
       driveSuffix = " (removal will sync to Google Drive on next sync)";
     }
@@ -1371,9 +1954,14 @@ function resetNewNotePrivacyBanner() {
   els.newNotePrivacyConfirm.checked = false;
 }
 
-function openNewNoteDialog({ prefillTitle = "", prefillBody = "" } = {}) {
+function openNewNoteDialog({ prefillTitle = "", prefillBody = "", triggerEl = null } = {}) {
+  const defaultTrigger = isMobileViewport() ? els.mobNewBtn : els.newNoteBtn;
   state.lastDialogTrigger =
-    document.activeElement instanceof HTMLElement ? document.activeElement : els.newNoteBtn;
+    triggerEl instanceof HTMLElement
+      ? triggerEl
+      : document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : defaultTrigger;
   clearInlineError(els.newNoteError);
   resetNewNotePrivacyBanner();
   els.newNoteForm.reset();
@@ -1487,9 +2075,13 @@ function populateSettingsForm() {
   updateConnectionStatus();
 }
 
-function openSettingsDialog() {
+function openSettingsDialog({ triggerEl = null } = {}) {
   state.lastDialogTrigger =
-    document.activeElement instanceof HTMLElement ? document.activeElement : els.settingsBtn;
+    triggerEl instanceof HTMLElement
+      ? triggerEl
+      : document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : els.settingsBtn;
   clearInlineError(els.settingsError);
   clearInlineInfo(els.settingsFeedback);
   els.syncBlockedAlert.hidden = true;
@@ -2032,7 +2624,8 @@ function bindDialogHandlers(dialogEl, closeButtons, fallbackTrigger) {
   }
 
   dialogEl.addEventListener("close", () => {
-    const target = state.lastDialogTrigger || fallbackTrigger;
+    const fallback = typeof fallbackTrigger === "function" ? fallbackTrigger() : fallbackTrigger;
+    const target = state.lastDialogTrigger || fallback;
     state.lastDialogTrigger = null;
     if (target && typeof target.focus === "function") {
       target.focus();
@@ -2042,9 +2635,64 @@ function bindDialogHandlers(dialogEl, closeButtons, fallbackTrigger) {
 
 function bindEvents() {
   els.themeToggleBtn.addEventListener("click", toggleTheme);
-  els.newNoteBtn.addEventListener("click", () => openNewNoteDialog());
-  els.settingsBtn.addEventListener("click", openSettingsDialog);
+  els.newNoteBtn.addEventListener("click", () =>
+    openNewNoteDialog({ triggerEl: els.newNoteBtn })
+  );
+  els.settingsBtn.addEventListener("click", () =>
+    openSettingsDialog({ triggerEl: els.settingsBtn })
+  );
   els.syncBtn.addEventListener("click", () => handleSyncDrive({ forceFullSync: false }));
+
+  // Sticky Mobile Bottom Bar (< 900px)
+  if (els.mobAllBtn) {
+    els.mobAllBtn.addEventListener("click", () => {
+      state.favouritesOnly = false;
+      els.folderFilter.value = "";
+      els.tagFilter.value = "";
+      syncFavFilterButton();
+      runSearch({ announceResults: true });
+      if (els.resultsHeading) {
+        els.resultsHeading.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
+        els.resultsHeading.focus({ preventScroll: true });
+      }
+    });
+  }
+  if (els.mobFavBtn) {
+    els.mobFavBtn.addEventListener("click", () => {
+      handleToggleFavFilter();
+      const target =
+        state.favouritesOnly && els.favStrip && !els.favStrip.hidden
+          ? els.favStrip
+          : els.resultsHeading;
+      if (target) {
+        target.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
+      }
+    });
+  }
+  if (els.mobNewBtn) {
+    els.mobNewBtn.addEventListener("click", () =>
+      openNewNoteDialog({ triggerEl: els.mobNewBtn })
+    );
+  }
+  if (els.mobSyncBtn) {
+    els.mobSyncBtn.addEventListener("click", () => {
+      if (isDriveConnected()) {
+        handleSyncDrive({ forceFullSync: false });
+      } else {
+        openSettingsDialog({ triggerEl: els.mobSyncBtn });
+      }
+    });
+  }
+
+  // Mobile "Back to list" jump button
+  if (els.backToListBtn) {
+    els.backToListBtn.addEventListener("click", () => {
+      if (els.resultsHeading) {
+        els.resultsHeading.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
+        els.resultsHeading.focus({ preventScroll: true });
+      }
+    });
+  }
 
   window.addEventListener("online", () => {
     updateConnectionStatus();
@@ -2089,6 +2737,22 @@ function bindEvents() {
     els.searchInput.focus();
   });
 
+  // Interactive checklist & inline note attachments
+  if (els.addChecklistForm) {
+    els.addChecklistForm.addEventListener("submit", handleAddChecklist);
+  }
+  if (els.noteAttachInput) {
+    els.noteAttachInput.addEventListener("change", async () => {
+      const files = els.noteAttachInput.files;
+      if (!files || files.length === 0) return;
+      try {
+        await handleAttachFilesToNote(files);
+      } finally {
+        els.noteAttachInput.value = "";
+      }
+    });
+  }
+
   // Reader & editor actions
   els.favBtn.addEventListener("click", handleToggleFavourite);
   els.editBtn.addEventListener("click", enterEditMode);
@@ -2113,7 +2777,7 @@ function bindEvents() {
   bindDialogHandlers(
     els.newNoteDialog,
     [els.closeNewNoteBtn, els.cancelNewNoteBtn],
-    els.newNoteBtn
+    () => (isMobileViewport() ? els.mobNewBtn : els.newNoteBtn)
   );
   els.newNoteForm.addEventListener("submit", handleCreateNote);
   els.newNoteBodyInput.addEventListener("input", () => {

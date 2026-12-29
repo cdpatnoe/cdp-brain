@@ -436,21 +436,44 @@ function toPortableRemoteItem(item) {
     favourite: Boolean(item.favourite),
     body: item.body || '',
     summary: item.summary || '',
+    checklist: Array.isArray(item.checklist) ? item.checklist.map((c) => ({ ...c })) : [],
     attachment: item.attachment ? { ...item.attachment } : null,
+    attachments: Array.isArray(item.attachments) ? item.attachments.map((a) => ({ ...a })) : [],
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
   };
 }
 
 function scanItemSensitive(item) {
-  const bodyAndExtracted = `${item.body || ''}\n${item.attachment?.extractedText || ''}`;
-  const findings = scanSensitive(bodyAndExtracted, item.title || '');
-  if (
-    findings.length === 0 &&
-    item.attachment?.fileName &&
-    item.attachment.fileName !== item.title
-  ) {
-    return scanSensitive('', item.attachment.fileName);
+  const checklistLines = Array.isArray(item.checklist)
+    ? item.checklist.map((c) => c?.text || '').filter(Boolean)
+    : [];
+  const embeddedExtracted = Array.isArray(item.attachments)
+    ? item.attachments.map((a) => a?.extractedText || '').filter(Boolean)
+    : [];
+
+  const textBlocks = [
+    item.body || '',
+    ...checklistLines,
+    item.attachment?.extractedText || '',
+    ...embeddedExtracted,
+  ].filter(Boolean);
+
+  const findings = scanSensitive(textBlocks.join('\n'), item.title || '');
+
+  const seenNames = new Set();
+  if (item.title) {
+    seenNames.add(item.title);
+  }
+  if (item.attachment?.fileName && !seenNames.has(item.attachment.fileName)) {
+    seenNames.add(item.attachment.fileName);
+    findings.push(...scanSensitive('', item.attachment.fileName));
+  }
+  for (const att of Array.isArray(item.attachments) ? item.attachments : []) {
+    if (att?.fileName && !seenNames.has(att.fileName)) {
+      seenNames.add(att.fileName);
+      findings.push(...scanSensitive('', att.fileName));
+    }
   }
   return findings;
 }
@@ -658,6 +681,11 @@ export async function syncWithGoogleDrive({
     if (remoteAttId && !trashCandidates.has(remoteAttId)) {
       trashCandidates.set(remoteAttId, deletedId);
     }
+    for (const att of Array.isArray(remoteDeleted?.attachments) ? remoteDeleted.attachments : []) {
+      if (att?.driveFileId && !trashCandidates.has(att.driveFileId)) {
+        trashCandidates.set(att.driveFileId, att.id || deletedId);
+      }
+    }
   }
 
   const failedTrashByTombstoneId = new Map();
@@ -692,7 +720,9 @@ export async function syncWithGoogleDrive({
   const workingItems = merged.items.map((item) => ({
     ...item,
     tags: [...item.tags],
+    checklist: Array.isArray(item.checklist) ? item.checklist.map((c) => ({ ...c })) : [],
     attachment: item.attachment ? { ...item.attachment } : null,
+    attachments: Array.isArray(item.attachments) ? item.attachments.map((a) => ({ ...a })) : [],
   }));
 
   for (const item of workingItems) {
@@ -715,56 +745,114 @@ export async function syncWithGoogleDrive({
       const blob = await getBlob(item.id);
       if (!blob) {
         warnings.push(`Skipped uploading attachment for "${item.title}": local binary blob missing.`);
+      } else {
+        report(`Uploading attachment ${item.attachment.fileName || item.title}…`);
+        try {
+          const ab = await blob.arrayBuffer();
+          const uploaded = await uploadMultipartBinary(fetchImpl, token, {
+            fileId: '',
+            name: item.attachment.fileName || `${item.id}`,
+            parentId: attachmentsFolderId,
+            mimeType: item.attachment.mimeType || blob.type || 'application/octet-stream',
+            bytes: new Uint8Array(ab),
+          });
+          item.attachment.driveFileId = uploaded.id || '';
+          item.attachment.size = uploaded.size != null ? Number(uploaded.size) : ab.byteLength;
+        } catch (err) {
+          warnings.push(`Failed to upload attachment "${item.attachment.fileName || item.title}": ${err.message}`);
+        }
+      }
+    }
+
+    for (const att of Array.isArray(item.attachments) ? item.attachments : []) {
+      if (!att || att.driveFileId) continue;
+      const blob = await getBlob(att.id);
+      if (!blob) {
+        warnings.push(
+          `Skipped uploading attachment "${att.fileName || att.id}" for "${item.title}": local binary blob missing.`
+        );
         continue;
       }
-      report(`Uploading attachment ${item.attachment.fileName || item.title}…`);
+      report(`Uploading attachment ${att.fileName || item.title}…`);
       try {
         const ab = await blob.arrayBuffer();
         const uploaded = await uploadMultipartBinary(fetchImpl, token, {
           fileId: '',
-          name: item.attachment.fileName || `${item.id}`,
+          name: att.fileName || `${att.id}`,
           parentId: attachmentsFolderId,
-          mimeType: item.attachment.mimeType || blob.type || 'application/octet-stream',
+          mimeType: att.mimeType || blob.type || 'application/octet-stream',
           bytes: new Uint8Array(ab),
         });
-        item.attachment.driveFileId = uploaded.id || '';
-        item.attachment.size = uploaded.size != null ? Number(uploaded.size) : ab.byteLength;
+        att.driveFileId = uploaded.id || '';
+        att.size = uploaded.size != null ? Number(uploaded.size) : ab.byteLength;
       } catch (err) {
-        warnings.push(`Failed to upload attachment "${item.attachment.fileName || item.title}": ${err.message}`);
+        warnings.push(`Failed to upload attachment "${att.fileName || att.id}": ${err.message}`);
       }
     }
   }
 
   // Step 6: Download missing (or `forceFullSync`) binary attachments into local `blobs` store.
   for (const item of workingItems) {
-    if ((item.kind !== 'pdf' && item.kind !== 'image') || !item.attachment?.driveFileId) {
-      continue;
-    }
-    const existingBlob = await getBlob(item.id);
-    const shouldDownload = !existingBlob || (forceFullSync && !item.dirty);
-    if (!shouldDownload) continue;
-
-    report(`Downloading attachment ${item.attachment.fileName || item.title}…`);
-    try {
-      const buffer = await driveBinaryRequest(
-        fetchImpl,
-        token,
-        `${DRIVE_API_BASE}/files/${encodeURIComponent(item.attachment.driveFileId)}?alt=media`
-      );
-      const blob = new Blob([buffer], {
-        type: item.attachment.mimeType || 'application/octet-stream',
-      });
-      await putBlob(item.id, blob);
-      if (item.kind === 'pdf' && !item.attachment.extractedText) {
-        const extracted = await extractPdfTextFromBuffer(buffer);
-        if (extracted) {
-          item.attachment.extractedText = extracted;
+    if ((item.kind === 'pdf' || item.kind === 'image') && item.attachment?.driveFileId) {
+      const existingBlob = await getBlob(item.id);
+      const shouldDownload = !existingBlob || (forceFullSync && !item.dirty);
+      if (shouldDownload) {
+        report(`Downloading attachment ${item.attachment.fileName || item.title}…`);
+        try {
+          const buffer = await driveBinaryRequest(
+            fetchImpl,
+            token,
+            `${DRIVE_API_BASE}/files/${encodeURIComponent(item.attachment.driveFileId)}?alt=media`
+          );
+          const blob = new Blob([buffer], {
+            type: item.attachment.mimeType || 'application/octet-stream',
+          });
+          await putBlob(item.id, blob);
+          if (item.kind === 'pdf' && !item.attachment.extractedText) {
+            const extracted = await extractPdfTextFromBuffer(buffer);
+            if (extracted) {
+              item.attachment.extractedText = extracted;
+            }
+          }
+        } catch (err) {
+          warnings.push(
+            `Failed to download attachment "${item.attachment.fileName || item.title}": ${err.message}`
+          );
         }
       }
-    } catch (err) {
-      warnings.push(
-        `Failed to download attachment "${item.attachment.fileName || item.title}": ${err.message}`
-      );
+    }
+
+    for (const att of Array.isArray(item.attachments) ? item.attachments : []) {
+      if (!att?.driveFileId) continue;
+      const existingBlob = await getBlob(att.id);
+      const shouldDownload = !existingBlob || (forceFullSync && !item.dirty);
+      if (!shouldDownload) continue;
+
+      report(`Downloading attachment ${att.fileName || item.title}…`);
+      try {
+        const buffer = await driveBinaryRequest(
+          fetchImpl,
+          token,
+          `${DRIVE_API_BASE}/files/${encodeURIComponent(att.driveFileId)}?alt=media`
+        );
+        const blob = new Blob([buffer], {
+          type: att.mimeType || 'application/octet-stream',
+        });
+        await putBlob(att.id, blob);
+        const isPdf =
+          (att.mimeType || '').toLowerCase() === 'application/pdf' ||
+          (att.fileName || '').toLowerCase().endsWith('.pdf');
+        if (isPdf && !att.extractedText) {
+          const extracted = await extractPdfTextFromBuffer(buffer);
+          if (extracted) {
+            att.extractedText = extracted;
+          }
+        }
+      } catch (err) {
+        warnings.push(
+          `Failed to download attachment "${att.fileName || att.id}": ${err.message}`
+        );
+      }
     }
   }
 

@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#1d4ed8" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0b1120" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="Offline-first personal brain for notes, PDFs, images, and Google Drive sync.">
+  <meta name="theme-color" content="#4338ca" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#090d16" media="(prefers-color-scheme: dark)">
+  <meta name="description" content="Offline-first personal brain for notes, checklists, PDFs, images, and Google Drive sync.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>cdp-brain — Offline Notes &amp; Search</title>
@@ -23,18 +23,18 @@
         <div class="brand-title-row">
           <h1 id="vault-heading" class="vault-title">cdp-brain</h1>
           <span id="connection-pill" class="status-pill status-pill-local">
-            <svg class="status-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <svg class="status-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
               <circle cx="8" cy="8" r="5" fill="currentColor"></circle>
             </svg>
             <span id="connection-pill-text">Online • Local Vault</span>
           </span>
         </div>
-        <p id="vault-subtitle" class="vault-subtitle">Offline-first personal brain — notes, PDFs &amp; images</p>
+        <p id="vault-subtitle" class="vault-subtitle">Offline-first personal brain</p>
       </div>
       <div class="header-actions">
-        <button type="button" id="sync-btn" class="btn btn-secondary" hidden>Sync</button>
+        <button type="button" id="sync-btn" class="btn btn-secondary desktop-only-action" hidden>Sync</button>
+        <button type="button" id="new-note-btn" class="btn btn-primary desktop-only-action">New Note</button>
         <button type="button" id="settings-btn" class="btn btn-secondary">Settings</button>
-        <button type="button" id="new-note-btn" class="btn btn-primary">New Note</button>
         <button type="button" id="theme-toggle-btn" class="btn btn-secondary" aria-pressed="false">Dark theme</button>
       </div>
     </div>
@@ -44,14 +44,14 @@
     <div class="filter-inner">
       <form id="search-form" role="search" class="search-form">
         <div class="field field-search">
-          <label for="search-input">Search vault</label>
+          <label for="search-input" class="search-label">Search vault</label>
           <div class="search-input-row">
             <input
               id="search-input"
               name="q"
               type="search"
               autocomplete="off"
-              placeholder="Titles, tags, notes, or PDF text"
+              placeholder="Search your brain — notes, checklists, tags, or PDFs…"
             >
             <button type="submit" id="search-submit-btn" class="btn btn-primary">Search</button>
             <button type="button" id="clear-filters-btn" class="btn btn-secondary">Clear</button>
@@ -99,9 +99,16 @@
       Loading offline vault…
     </p>
 
+    <section id="fav-strip" class="fav-strip" aria-labelledby="fav-strip-heading" hidden>
+      <div class="fav-strip-header">
+        <h2 id="fav-strip-heading" class="fav-strip-heading">Favourites</h2>
+      </div>
+      <div id="fav-strip-list" class="fav-strip-list"></div>
+    </section>
+
     <div class="workspace-grid">
       <section class="doc-list-pane" aria-labelledby="results-heading">
-        <h2 id="results-heading" class="pane-heading">
+        <h2 id="results-heading" class="pane-heading" tabindex="-1">
           Documents (<span id="doc-count">0</span>)
         </h2>
         <p id="doc-list-empty" class="empty-hint" hidden>
@@ -113,6 +120,12 @@
       <section class="reader-pane" aria-labelledby="reader-heading">
         <div class="reader-header">
           <div class="reader-title-group">
+            <button type="button" id="back-to-list-btn" class="btn btn-ghost back-to-list-btn mobile-only-action">
+              <svg class="action-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M15 18l-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              <span>Back to list</span>
+            </button>
             <h2 id="reader-heading" class="doc-title" tabindex="-1">Select a document</h2>
             <div id="doc-meta" class="doc-meta" hidden></div>
           </div>
@@ -146,6 +159,59 @@
         <div id="reader-content" class="reader-content" hidden>
           <div id="doc-read-view" class="doc-read-view">
             <div id="doc-text-body" class="plain-text-view" tabindex="0" hidden></div>
+
+            <section id="doc-checklist-section" class="note-sub-section" aria-labelledby="checklist-heading" hidden>
+              <div class="section-header-row">
+                <h3 id="checklist-heading" class="sub-heading">Checklist</h3>
+                <span id="checklist-progress-pill" class="progress-pill" hidden></span>
+              </div>
+              <ul id="checklist-items" class="checklist-list"></ul>
+              <form id="add-checklist-form" class="add-checklist-form">
+                <div class="field">
+                  <label for="add-checklist-input">Add checklist item</label>
+                  <div class="add-checklist-row">
+                    <input
+                      id="add-checklist-input"
+                      name="checklistText"
+                      type="text"
+                      autocomplete="off"
+                      placeholder="Add an item…"
+                    >
+                    <button type="submit" id="add-checklist-btn" class="btn btn-secondary">Add</button>
+                  </div>
+                </div>
+              </form>
+            </section>
+
+            <section id="doc-attachments-section" class="note-sub-section" aria-labelledby="note-attachments-heading" hidden>
+              <div class="section-header-row">
+                <h3 id="note-attachments-heading" class="sub-heading">Attachments</h3>
+                <span id="note-attachments-count" class="progress-pill" hidden></span>
+              </div>
+              <div id="note-attach-privacy-alert" class="privacy-alert" role="alert" hidden>
+                <p class="privacy-alert-title">Privacy check flagged attached PDF or filename</p>
+                <p class="privacy-alert-desc">
+                  The file was attached locally, but Google Drive sync skips items with flagged patterns until reviewed.
+                </p>
+                <ul id="note-attach-privacy-list" class="privacy-findings-list"></ul>
+              </div>
+              <p id="note-attachments-empty" class="field-hint" hidden>
+                No PDFs or photos attached to this note yet.
+              </p>
+              <ul id="note-attachments-list" class="note-attachments-list"></ul>
+              <div class="file-picker note-attach-picker">
+                <input
+                  id="note-attach-input"
+                  type="file"
+                  multiple
+                  accept=".pdf,image/*"
+                  class="sr-only sr-only-input"
+                >
+                <label for="note-attach-input" class="btn btn-secondary file-upload-label">
+                  Attach PDF or photo
+                </label>
+              </div>
+            </section>
 
             <div id="doc-pdf-view" class="pdf-view" hidden>
               <div class="pdf-actions">
@@ -227,7 +293,7 @@
                 <textarea
                   id="edit-textarea"
                   name="content"
-                  rows="18"
+                  rows="16"
                   aria-describedby="edit-hint"
                   spellcheck="true"
                 ></textarea>
@@ -259,11 +325,40 @@
   </main>
 
   <footer class="app-footer">
-    <p>cdp-brain PWA • v0.8.0 • Offline-First • Zero Backend</p>
+    <p>cdp-brain PWA • v0.9.0 • Offline-First • Zero Backend</p>
     <p class="footer-note">
       Keep passwords, recovery codes, and sensitive government IDs in a dedicated password manager.
     </p>
   </footer>
+
+  <!-- Sticky Mobile Bottom Bar (< 900px only) -->
+  <nav id="mobile-bottom-bar" class="mobile-bottom-bar" aria-label="Quick actions">
+    <button type="button" id="mob-all-btn" class="mob-bar-btn">
+      <svg class="mob-bar-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+      </svg>
+      <span>All</span>
+    </button>
+    <button type="button" id="mob-fav-btn" class="mob-bar-btn btn-fav-toggle" aria-pressed="false">
+      <svg class="mob-bar-icon star-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M12 2.5l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.39 6.16 20.46l1.11-6.5-4.72-4.6 6.53-.95L12 2.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"></path>
+      </svg>
+      <span>Favourites</span>
+    </button>
+    <button type="button" id="mob-new-btn" class="mob-bar-btn mob-bar-btn-primary">
+      <svg class="mob-bar-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>
+      </svg>
+      <span>New Note</span>
+    </button>
+    <button type="button" id="mob-sync-btn" class="mob-bar-btn">
+      <svg class="mob-bar-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M21 12a9 9 0 0 1-15.5 6.36L3 16M3 12a9 9 0 0 1 15.5-6.36L21 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+        <path d="M21 3v5h-5M3 21v-5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+      </svg>
+      <span>Sync</span>
+    </button>
+  </nav>
 
   <!-- Native Modal Dialog 1: New Note or Import Files -->
   <dialog id="new-note-dialog" class="modal-dialog" closedby="any" aria-labelledby="new-note-title">

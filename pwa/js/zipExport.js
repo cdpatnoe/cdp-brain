@@ -110,6 +110,17 @@ function allocateUniqueZipPath(folder, filename, usedPaths) {
 
 function formatNotePlainText(item) {
   let body = String(item?.body ?? '');
+  const checklist = Array.isArray(item?.checklist) ? item.checklist : [];
+  const checklistLines = checklist
+    .filter((entry) => entry && typeof entry.text === 'string' && entry.text.trim())
+    .map((entry) => `${entry.done ? '[x]' : '[ ]'} ${entry.text.trim()}`);
+
+  if (checklistLines.length > 0) {
+    const trimmedBody = body.trimEnd();
+    const block = checklistLines.join('\n');
+    body = trimmedBody ? `${trimmedBody}\n\n${block}\n` : `${block}\n`;
+  }
+
   const existingInline = new Set(extractInlineTags(body).map((t) => t.toLowerCase()));
   const missingTags = (Array.isArray(item?.tags) ? item.tags : [])
     .map((t) => String(t ?? '').replace(/^#+/, '').trim())
@@ -256,10 +267,26 @@ export function buildZipArchive(entries = []) {
   return output;
 }
 
+async function blobToUint8Array(blob) {
+  if (!blob) return null;
+  if (blob instanceof Uint8Array) {
+    return blob;
+  }
+  if (blob instanceof ArrayBuffer) {
+    return new Uint8Array(blob);
+  }
+  if (typeof blob.arrayBuffer === 'function') {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return null;
+}
+
 /**
  * Package every JSON vault item into a portable plain-file ZIP archive:
- * - Each `note` becomes `<Folder>/<SafeTitle>.txt` (with inline `#tags` appended
- *   when not already present in the body so zero metadata is lost).
+ * - Each `note` becomes `<Folder>/<SafeTitle>.txt` (with `[x]`/`[ ]` checklist
+ *   lines and inline `#tags` appended when not already present in the body so
+ *   zero metadata is lost), plus any embedded `item.attachments[]` blobs in the
+ *   same folder.
  * - Each `pdf` / `image` blob becomes `<Folder>/<fileName>`.
  * - Includes a fresh root `_index.md` lookup table when `includeIndexMd === true`.
  *
@@ -286,19 +313,8 @@ export async function exportVaultAsZip({
     const mtimeMs = Date.parse(item.updatedAt || item.createdAt || '') || Date.now();
 
     if (item.kind === 'pdf' || item.kind === 'image') {
-      const blob = await getBlob(item.id);
-      if (!blob) continue;
-
-      let binaryBytes;
-      if (blob instanceof Uint8Array) {
-        binaryBytes = blob;
-      } else if (blob instanceof ArrayBuffer) {
-        binaryBytes = new Uint8Array(blob);
-      } else if (typeof blob.arrayBuffer === 'function') {
-        binaryBytes = new Uint8Array(await blob.arrayBuffer());
-      } else {
-        continue;
-      }
+      const binaryBytes = await blobToUint8Array(await getBlob(item.id));
+      if (!binaryBytes) continue;
 
       const fallbackExt = item.kind === 'pdf' ? '.pdf' : '';
       const rawFileName =
@@ -319,6 +335,20 @@ export async function exportVaultAsZip({
         data: formatNotePlainText(item),
         mtimeMs,
       });
+
+      for (const att of Array.isArray(item.attachments) ? item.attachments : []) {
+        if (!att?.id) continue;
+        const binaryBytes = await blobToUint8Array(await getBlob(att.id));
+        if (!binaryBytes) continue;
+
+        const safeFileName = sanitizeFilenameSegment(att.fileName || att.id, 'attachment');
+        const attPath = allocateUniqueZipPath(folder, safeFileName, usedPaths);
+        entries.push({
+          path: attPath,
+          data: binaryBytes,
+          mtimeMs,
+        });
+      }
     }
   }
 

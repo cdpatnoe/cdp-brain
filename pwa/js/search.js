@@ -134,7 +134,15 @@ function truncateText(text, maxLen = 150) {
 
 function buildSnippet(item, phrases, terms) {
   const extractedText = item?.attachment?.extractedText || '';
-  const rawContent = [item?.body || '', extractedText].filter(Boolean).join('\n');
+  const checklistText = Array.isArray(item?.checklist)
+    ? item.checklist.map((c) => c?.text || '').filter(Boolean).join(' · ')
+    : '';
+  const embeddedExtractedText = Array.isArray(item?.attachments)
+    ? item.attachments.map((a) => a?.extractedText || '').filter(Boolean).join('\n')
+    : '';
+  const rawContent = [item?.body || '', checklistText, extractedText, embeddedExtractedText]
+    .filter(Boolean)
+    .join('\n');
   const plainContent = cleanPlainText(rawContent);
   const needles = [...phrases, ...terms].filter(Boolean);
 
@@ -167,6 +175,9 @@ function buildSnippet(item, phrases, terms) {
   }
   if (item?.attachment?.fileName) {
     return truncateText(cleanPlainText(item.attachment.fileName), 150);
+  }
+  if (Array.isArray(item?.attachments) && item.attachments.length > 0 && item.attachments[0]?.fileName) {
+    return truncateText(cleanPlainText(item.attachments[0].fileName), 150);
   }
   return '';
 }
@@ -278,10 +289,21 @@ export function searchItems(
     const tagsField = prepareField(Array.isArray(item.tags) ? item.tags.join(' ') : '');
     const summaryField = prepareField(item.summary || '');
     const folderField = prepareField(item.folder || '');
+    const checklistText = Array.isArray(item.checklist)
+      ? item.checklist.map((c) => c?.text || '').filter(Boolean).join(' ')
+      : '';
+    const embeddedAttachmentsText = Array.isArray(item.attachments)
+      ? item.attachments
+          .map((a) => `${a?.fileName || ''} ${a?.extractedText || ''}`.trim())
+          .filter(Boolean)
+          .join(' ')
+      : '';
     const contentText = [
       item.body || '',
+      checklistText,
       item.attachment?.extractedText || '',
       item.attachment?.fileName || '',
+      embeddedAttachmentsText,
     ]
       .filter(Boolean)
       .join(' ');

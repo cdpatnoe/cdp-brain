@@ -21,6 +21,8 @@ import {
 } from '../pwa/js/model.js';
 import {
   _resetInMemoryStorageForTests,
+  addChecklistItem,
+  addNoteAttachment,
   deleteBlob,
   deleteItem,
   deleteTombstone,
@@ -35,8 +37,11 @@ import {
   putBlob,
   putItem,
   putTombstone,
+  removeChecklistItem,
+  removeNoteAttachment,
   saveSettings,
   seedStarterVaultIfEmpty,
+  toggleChecklistItem,
   toggleFavourite,
 } from '../pwa/js/storage.js';
 import { normalizeQueryTerms, searchItems } from '../pwa/js/search.js';
@@ -541,6 +546,67 @@ describe('model.js', () => {
     assert.ok(md.includes('| ★ Boiler \\| Notes | Home | #home #boiler | .txt | 2026-12-29 | Pressure 1.4 bar |'));
     assert.ok(md.includes('| Manual | / | — | .pdf | 2026-12-28 | (no embedded text) |'));
   });
+
+  it('normalizes checklist and embedded attachments, summarizes checklist-only notes, and preserves them in LWW merge', () => {
+    const checklistNote = createItem({
+      id: 'chk-note',
+      title: 'Packing List',
+      folder: 'Travel',
+      body: '',
+      checklist: [
+        { text: 'UK-to-EU\x00 plug adapter', done: true },
+        { id: 'c-2', text: 'Boarding pass', done: 1 },
+        { text: '   \x07  ', done: false },
+        { id: 'c-3', text: 'Refillable water bottle', done: false },
+        { id: 'c-4', text: 'Check departure platform', done: false },
+      ],
+      attachments: [
+        {
+          fileName: 'ticket.pdf',
+          mimeType: 'application/pdf',
+          size: 4096,
+          extractedText: 'Carriage 12 Seat 44',
+        },
+      ],
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+
+    assert.equal(checklistNote.checklist.length, 4);
+    assert.ok(checklistNote.checklist[0].id);
+    assert.equal(checklistNote.checklist[0].text, 'UK-to-EU plug adapter');
+    assert.equal(checklistNote.checklist[0].done, true);
+    assert.equal(checklistNote.checklist[1].id, 'c-2');
+    assert.equal(checklistNote.checklist[1].done, true);
+    assert.equal(checklistNote.checklist[2].done, false);
+    assert.equal(checklistNote.attachment, null);
+    assert.equal(checklistNote.attachments.length, 1);
+    assert.ok(checklistNote.attachments[0].id);
+    assert.equal(checklistNote.attachments[0].fileName, 'ticket.pdf');
+    assert.equal(checklistNote.attachments[0].driveFileId, '');
+    assert.ok(checklistNote.summary.startsWith('Checklist (2/4 done): UK-to-EU plug adapter'));
+
+    // LWW merge preserves checklist & embedded attachments from winning revision
+    const remoteNewer = createItem({
+      ...checklistNote,
+      checklist: [
+        ...checklistNote.checklist.slice(0, 2),
+        { id: 'c-3', text: 'Refillable water bottle', done: true },
+        checklistNote.checklist[3],
+      ],
+      attachments: [
+        { ...checklistNote.attachments[0], driveFileId: 'drv-emb-1' },
+      ],
+      updatedAt: '2026-12-29T11:00:00.000Z',
+    });
+
+    const merged = mergeVaultSnapshots(
+      { items: [checklistNote], tombstones: {}, folders: ['Travel'] },
+      { items: [remoteNewer], tombstones: {}, folders: ['Travel'] }
+    );
+    assert.equal(merged.items.length, 1);
+    assert.equal(merged.items[0].checklist[2].done, true);
+    assert.equal(merged.items[0].attachments[0].driveFileId, 'drv-emb-1');
+  });
 });
 
 // ============================================================================
@@ -635,6 +701,13 @@ describe('storage.js', () => {
     assert.equal(boiler.folder, 'Home');
     assert.equal(boiler.favourite, true);
 
+    const eurostar = items.find((i) => i.title === 'Eurostar Packing Checklist');
+    assert.ok(eurostar);
+    assert.equal(eurostar.folder, 'Travel');
+    assert.equal(eurostar.checklist.length, 4);
+    assert.equal(eurostar.checklist.filter((c) => c.done).length, 1);
+    assert.equal(eurostar.checklist.filter((c) => !c.done).length, 3);
+
     const folders = new Set(items.map((i) => i.folder));
     assert.ok(folders.has('/'));
     assert.ok(folders.has('Home'));
@@ -642,7 +715,8 @@ describe('storage.js', () => {
     assert.ok(folders.has('Taxes'));
 
     for (const item of items) {
-      const findings = scanSensitive(item.body, item.title);
+      const text = [item.body, ...(item.checklist || []).map((c) => c.text)].join('\n');
+      const findings = scanSensitive(text, item.title);
       assert.deepEqual(findings, [], `Starter item "${item.title}" triggered privacy scanner`);
     }
   });
@@ -773,6 +847,129 @@ describe('storage.js', () => {
       }
     }
   });
+
+  it('supports toggleChecklistItem, addChecklistItem, and removeChecklistItem with dirty & summary updates', async () => {
+    await putItem({
+      id: 'chk-1',
+      kind: 'note',
+      title: 'Weekend Errands',
+      folder: 'Home',
+      body: '',
+      checklist: [{ id: 'c-1', text: 'Buy milk', done: false }],
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      dirty: false,
+    });
+
+    const added = await addChecklistItem('chk-1', 'Pick up parcel');
+    assert.equal(added.checklist.length, 2);
+    assert.equal(added.checklist[1].text, 'Pick up parcel');
+    assert.equal(added.checklist[1].done, false);
+    assert.equal(added.dirty, true);
+    assert.notEqual(added.updatedAt, '2026-01-01T00:00:00.000Z');
+    assert.ok(added.summary.includes('Checklist (0/2 done)'));
+
+    const toggled = await toggleChecklistItem('chk-1', 'c-1');
+    assert.equal(toggled.checklist[0].done, true);
+    assert.equal(toggled.dirty, true);
+    assert.ok(toggled.summary.includes('Checklist (1/2 done)'));
+
+    const secondId = toggled.checklist[1].id;
+    const removed = await removeChecklistItem('chk-1', secondId);
+    assert.equal(removed.checklist.length, 1);
+    assert.equal(removed.checklist[0].id, 'c-1');
+    assert.ok(removed.summary.includes('Checklist (1/1 done)'));
+
+    assert.equal(await toggleChecklistItem('missing-item', 'c-1'), null);
+    assert.equal(await toggleChecklistItem('chk-1', 'missing-check'), null);
+    assert.equal(await addChecklistItem('chk-1', '   '), null);
+    assert.equal(await removeChecklistItem('chk-1', 'missing-check'), null);
+  });
+
+  it('supports addNoteAttachment, removeNoteAttachment, deleteItem cleanup, and backup round-trip with embedded blobs', async () => {
+    await putItem({
+      id: 'note-att',
+      kind: 'note',
+      title: 'Trip Notes',
+      folder: 'Travel',
+      body: 'Hotel booking and map attached.',
+      checklist: [{ id: 'c-trip', text: 'Print boarding pass', done: false }],
+      dirty: false,
+    });
+
+    const pdfBytes = buildMinimalPdf('Embedded Eurostar Booking Confirmation');
+    const { item: withPdf, attachment: pdfAtt } = await addNoteAttachment(
+      'note-att',
+      {
+        fileName: 'eurostar-booking.pdf',
+        mimeType: 'application/pdf',
+        size: pdfBytes.byteLength,
+        extractedText: 'Embedded Eurostar Booking Confirmation',
+      },
+      new Blob([pdfBytes], { type: 'application/pdf' })
+    );
+    assert.equal(withPdf.attachments.length, 1);
+    assert.equal(withPdf.dirty, true);
+    assert.equal(pdfAtt.fileName, 'eurostar-booking.pdf');
+    assert.equal(pdfAtt.driveFileId, '');
+    const storedPdf = await getBlob(pdfAtt.id);
+    assert.deepEqual(new Uint8Array(await storedPdf.arrayBuffer()), pdfBytes);
+
+    const imgBytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]);
+    const { attachment: imgAtt } = await addNoteAttachment(
+      'note-att',
+      { fileName: 'platform-map.png', mimeType: 'image/png', size: imgBytes.byteLength },
+      imgBytes
+    );
+
+    // Round-trip backup preserves checklist + embedded attachment metadata + blobs keyed by att.id
+    const backupJson = await exportVaultBackup();
+    _resetInMemoryStorageForTests();
+    const restored = await importVaultBackup(backupJson);
+    assert.equal(restored.importedItems, 1);
+    assert.equal(restored.importedBlobs, 2);
+
+    const restoredNote = await getItem('note-att');
+    assert.equal(restoredNote.checklist.length, 1);
+    assert.equal(restoredNote.attachments.length, 2);
+    assert.deepEqual(
+      new Uint8Array(await (await getBlob(pdfAtt.id)).arrayBuffer()),
+      pdfBytes
+    );
+    assert.deepEqual(
+      new Uint8Array(await (await getBlob(imgAtt.id)).arrayBuffer()),
+      imgBytes
+    );
+
+    // Simulate synced driveFileIds on both embedded attachments
+    await putItem({
+      ...restoredNote,
+      attachments: [
+        { ...restoredNote.attachments[0], driveFileId: 'drv-emb-pdf' },
+        { ...restoredNote.attachments[1], driveFileId: 'drv-emb-img' },
+      ],
+    });
+
+    // removeNoteAttachment removes metadata, deletes blob, records Drive tombstone
+    const afterRemove = await removeNoteAttachment('note-att', pdfAtt.id, { recordTombstone: true });
+    assert.equal(afterRemove.attachments.length, 1);
+    assert.equal(afterRemove.dirty, true);
+    assert.equal(await getBlob(pdfAtt.id), null);
+    const tombsAfterRemove = await getAllTombstones();
+    assert.ok(tombsAfterRemove.some((t) => t.id === pdfAtt.id && t.driveFileId === 'drv-emb-pdf'));
+
+    // deleteItem cleans up remaining embedded attachment blobs & records their Drive tombstones
+    const deleted = await deleteItem('note-att', { recordTombstone: true });
+    assert.equal(deleted, true);
+    assert.equal(await getBlob(imgAtt.id), null);
+    const tombsAfterDelete = await getAllTombstones();
+    assert.ok(tombsAfterDelete.some((t) => t.id === 'note-att'));
+    assert.ok(tombsAfterDelete.some((t) => t.id === imgAtt.id && t.driveFileId === 'drv-emb-img'));
+
+    await assert.rejects(
+      () => addNoteAttachment('nonexistent-note', { fileName: 'x.pdf' }, new Uint8Array([1])),
+      /not found/i
+    );
+  });
 });
 
 // ============================================================================
@@ -870,6 +1067,46 @@ describe('search.js', () => {
       tagFiltered.map((r) => r.item.id),
       ['i-3']
     );
+  });
+
+  it('searches checklist items and embedded note attachment fileName and extractedText', () => {
+    const richItems = [
+      ...sampleItems,
+      createItem({
+        id: 'i-5',
+        kind: 'note',
+        title: 'Paris Trip Plan',
+        folder: 'Travel',
+        body: 'Weekend getaway notes.',
+        checklist: [
+          { id: 'c-1', text: 'Pack rechargeable powerbank', done: false },
+          { id: 'c-2', text: 'Reserve Louvre morning slot', done: true },
+        ],
+        attachments: [
+          {
+            id: 'att-hotel',
+            fileName: 'marais-hotel-voucher.pdf',
+            mimeType: 'application/pdf',
+            size: 2048,
+            extractedText: 'Check-in starts at 15:00 Rue des Rosiers confirmation',
+          },
+        ],
+      }),
+    ];
+
+    const checklistHits = searchItems(richItems, 'powerbank');
+    assert.equal(checklistHits.length, 1);
+    assert.equal(checklistHits[0].item.id, 'i-5');
+    assert.ok(checklistHits[0].snippet.includes('powerbank'));
+
+    const embeddedPdfHits = searchItems(richItems, '"Rue des Rosiers"');
+    assert.equal(embeddedPdfHits.length, 1);
+    assert.equal(embeddedPdfHits[0].item.id, 'i-5');
+    assert.ok(embeddedPdfHits[0].snippet.includes('Rue des Rosiers'));
+
+    const embeddedFileNameHits = searchItems(richItems, 'marais voucher');
+    assert.equal(embeddedFileNameHits.length, 1);
+    assert.equal(embeddedFileNameHits[0].item.id, 'i-5');
   });
 });
 
@@ -1024,6 +1261,63 @@ describe('notionImport.js and zipExport.js', () => {
 
     const indexText = decoder.decode(byPath.get('_index.md').bytes);
     assert.ok(indexText.includes('★ Boiler Notes'));
+  });
+
+  it('exports note checklists as [x]/[ ] lines and embedded attachment blobs alongside the note', async () => {
+    const boardingPdf = buildMinimalPdf('Eurostar Coach 7 Seat 19');
+    const mapPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+    await putItem({
+      id: 'note-with-extras',
+      kind: 'note',
+      title: 'Eurostar Trip',
+      folder: 'Travel',
+      tags: ['travel', 'eurostar'],
+      body: 'Meet at St Pancras 60 minutes early.',
+      checklist: [
+        { id: 'c1', text: 'UK-to-EU plug adapter', done: true },
+        { id: 'c2', text: 'Boarding pass', done: false },
+      ],
+    });
+    await addNoteAttachment(
+      'note-with-extras',
+      {
+        fileName: 'boarding-pass.pdf',
+        mimeType: 'application/pdf',
+        size: boardingPdf.byteLength,
+        extractedText: 'Eurostar Coach 7 Seat 19',
+      },
+      new Blob([boardingPdf], { type: 'application/pdf' })
+    );
+    await addNoteAttachment(
+      'note-with-extras',
+      {
+        fileName: 'station-map.png',
+        mimeType: 'image/png',
+        size: mapPng.byteLength,
+      },
+      mapPng
+    );
+
+    const exported = await exportVaultAsZip({ getAllItems, getBlob, includeIndexMd: true });
+    assert.equal(exported.fileCount, 4);
+
+    const unzipped = await readZipEntries(exported.bytes);
+    const byPath = new Map(unzipped.map((e) => [e.path, e]));
+
+    assert.ok(byPath.has('Travel/Eurostar Trip.txt'));
+    assert.ok(byPath.has('Travel/boarding-pass.pdf'));
+    assert.ok(byPath.has('Travel/station-map.png'));
+    assert.ok(byPath.has('_index.md'));
+
+    const noteText = decoder.decode(byPath.get('Travel/Eurostar Trip.txt').bytes);
+    assert.ok(noteText.includes('Meet at St Pancras 60 minutes early.'));
+    assert.ok(noteText.includes('[x] UK-to-EU plug adapter'));
+    assert.ok(noteText.includes('[ ] Boarding pass'));
+    assert.ok(noteText.includes('#travel #eurostar'));
+
+    assert.deepEqual(byPath.get('Travel/boarding-pass.pdf').bytes, boardingPdf);
+    assert.deepEqual(byPath.get('Travel/station-map.png').bytes, mapPng);
   });
 });
 
@@ -1386,5 +1680,183 @@ describe('drive.js', () => {
     assert.equal((await getItem('dirty-note')).title, 'Fresh Local Edit');
     const refreshedBlob = await getBlob('img-1');
     assert.deepEqual(new Uint8Array(await refreshedBlob.arrayBuffer()), freshBytes);
+  });
+
+  it('syncs embedded note attachments across two devices (upload, download, PDF extraction, and Drive Trash)', async () => {
+    const drive = createMockDriveServer();
+    const pdfBytes = buildMinimalPdf('Embedded Flight Itinerary London to Paris');
+    const photoBytes = new Uint8Array([137, 80, 78, 71, 42, 43, 44, 45]);
+
+    // Device A: create a note with checklist + two embedded attachments and sync
+    await putItem({
+      id: 'travel-note',
+      kind: 'note',
+      title: 'Paris Weekend',
+      folder: 'Travel',
+      body: 'Hotel and boarding pass inside.',
+      checklist: [
+        { id: 'c-a', text: 'Pack plug adapter', done: true },
+        { id: 'c-b', text: 'Confirm taxi', done: false },
+      ],
+      dirty: true,
+    });
+    const { attachment: pdfAtt } = await addNoteAttachment(
+      'travel-note',
+      {
+        fileName: 'itinerary.pdf',
+        mimeType: 'application/pdf',
+        size: pdfBytes.byteLength,
+        extractedText: '',
+      },
+      new Blob([pdfBytes], { type: 'application/pdf' })
+    );
+    const { attachment: photoAtt } = await addNoteAttachment(
+      'travel-note',
+      {
+        fileName: 'hotel-front.png',
+        mimeType: 'image/png',
+        size: photoBytes.byteLength,
+      },
+      photoBytes
+    );
+
+    const resA = await syncWithGoogleDrive({
+      folderName: 'cdp-brain',
+      fetchImpl: drive.fetchImpl,
+      tokenOverride: 'test-token',
+    });
+    assert.equal(resA.pushed, 1);
+    assert.deepEqual(resA.warnings, []);
+    assert.deepEqual(resA.blockedSensitive, []);
+
+    const syncedNoteA = await getItem('travel-note');
+    assert.equal(syncedNoteA.attachments.length, 2);
+    const syncedPdfAtt = syncedNoteA.attachments.find((a) => a.id === pdfAtt.id);
+    const syncedPhotoAtt = syncedNoteA.attachments.find((a) => a.id === photoAtt.id);
+    assert.ok(syncedPdfAtt.driveFileId);
+    assert.ok(syncedPhotoAtt.driveFileId);
+
+    // Verify both binaries were uploaded into attachments/
+    const attFolder = Array.from(drive.files.values()).find((f) => f.name === 'attachments');
+    assert.ok(attFolder);
+    assert.deepEqual(drive.files.get(syncedPdfAtt.driveFileId).parents, [attFolder.id]);
+    assert.deepEqual(drive.files.get(syncedPhotoAtt.driveFileId).parents, [attFolder.id]);
+
+    // Device B: fresh local storage syncs and downloads checklist + embedded blobs + extracts PDF text
+    _resetInMemoryStorageForTests();
+    const resB = await syncWithGoogleDrive({
+      folderName: 'cdp-brain',
+      fetchImpl: drive.fetchImpl,
+      tokenOverride: 'test-token',
+    });
+    assert.equal(resB.pulled, 1);
+    assert.deepEqual(resB.warnings, []);
+
+    const noteB = await getItem('travel-note');
+    assert.equal(noteB.checklist.length, 2);
+    assert.equal(noteB.checklist[0].done, true);
+    assert.equal(noteB.attachments.length, 2);
+    assert.equal(
+      noteB.attachments.find((a) => a.id === pdfAtt.id).extractedText,
+      'Embedded Flight Itinerary London to Paris'
+    );
+    assert.deepEqual(
+      new Uint8Array(await (await getBlob(pdfAtt.id)).arrayBuffer()),
+      pdfBytes
+    );
+    assert.deepEqual(
+      new Uint8Array(await (await getBlob(photoAtt.id)).arrayBuffer()),
+      photoBytes
+    );
+
+    // Device B removes the photo attachment and syncs -> remote photo trashed on Drive
+    await removeNoteAttachment('travel-note', photoAtt.id, { recordTombstone: true });
+    const resB2 = await syncWithGoogleDrive({
+      folderName: 'cdp-brain',
+      fetchImpl: drive.fetchImpl,
+      tokenOverride: 'test-token',
+    });
+    assert.equal(resB2.trashed, 1);
+    assert.equal(drive.files.get(syncedPhotoAtt.driveFileId).trashed, true);
+    assert.equal(drive.files.get(syncedPdfAtt.driveFileId).trashed, false);
+  });
+
+  it('blocks dirty notes when sensitive data appears in checklist text or embedded attachment extractedText/fileName', async () => {
+    const drive = createMockDriveServer();
+
+    await putItem({
+      id: 'sens-checklist',
+      kind: 'note',
+      title: 'Router Setup',
+      folder: 'Home',
+      body: 'Router checklist',
+      checklist: [{ id: 'c-sec', text: 'password: SuperSecretRouter99', done: false }],
+      dirty: true,
+    });
+
+    await putItem({
+      id: 'sens-emb-text',
+      kind: 'note',
+      title: 'HR Letter',
+      folder: 'Personal IDs',
+      body: 'See attached PDF.',
+      dirty: true,
+    });
+    const niPdfBytes = buildMinimalPdf('National Insurance: QQ 12 34 56 C');
+    const { attachment: niAtt } = await addNoteAttachment(
+      'sens-emb-text',
+      {
+        fileName: 'letter.pdf',
+        mimeType: 'application/pdf',
+        size: niPdfBytes.byteLength,
+        extractedText: 'National Insurance: QQ 12 34 56 C',
+      },
+      new Blob([niPdfBytes], { type: 'application/pdf' })
+    );
+
+    await putItem({
+      id: 'sens-emb-name',
+      kind: 'note',
+      title: 'Trip Docs',
+      folder: 'Travel',
+      body: 'Scans attached.',
+      dirty: true,
+    });
+    const { attachment: passportAtt } = await addNoteAttachment(
+      'sens-emb-name',
+      {
+        fileName: 'passport-copy.pdf',
+        mimeType: 'application/pdf',
+        size: 4,
+        extractedText: '',
+      },
+      new Uint8Array([37, 80, 68, 70])
+    );
+
+    // First sync with allowSensitive = false: all 3 blocked, zero embedded blobs uploaded
+    const res1 = await syncWithGoogleDrive({
+      folderName: 'cdp-brain',
+      allowSensitive: false,
+      fetchImpl: drive.fetchImpl,
+      tokenOverride: 'test-token',
+    });
+    assert.equal(res1.pushed, 0);
+    assert.equal(res1.blockedSensitive.length, 3);
+    assert.equal((await getItem('sens-emb-text')).attachments[0].driveFileId, '');
+    assert.equal((await getItem('sens-emb-name')).attachments[0].driveFileId, '');
+
+    // Second sync with allowSensitive = true: all 3 notes & embedded blobs upload cleanly
+    const res2 = await syncWithGoogleDrive({
+      folderName: 'cdp-brain',
+      allowSensitive: true,
+      fetchImpl: drive.fetchImpl,
+      tokenOverride: 'test-token',
+    });
+    assert.equal(res2.pushed, 3);
+    assert.equal(res2.blockedSensitive.length, 0);
+    assert.ok((await getItem('sens-emb-text')).attachments.find((a) => a.id === niAtt.id).driveFileId);
+    assert.ok(
+      (await getItem('sens-emb-name')).attachments.find((a) => a.id === passportAtt.id).driveFileId
+    );
   });
 });
