@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#1d4ed8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b1120" media="(prefers-color-scheme: dark)">
+  <meta name="description" content="Offline-first personal reference vault for plain Markdown notes, PDFs, and optional Google Drive sync.">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Reference Vault — Offline Notes &amp; Search</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <div class="header-inner">
+      <div class="brand-group">
+        <div class="brand-title-row">
+          <h1 id="vault-heading" class="vault-title">Reference Vault</h1>
+          <span id="connection-pill" class="status-pill status-pill-local">
+            <svg class="status-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <circle cx="8" cy="8" r="5" fill="currentColor"></circle>
+            </svg>
+            <span id="connection-pill-text">Online • Local Vault</span>
+          </span>
+        </div>
+        <p id="vault-subtitle" class="vault-subtitle">Offline-first plain Markdown notes &amp; PDF search</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" id="sync-btn" class="btn btn-secondary" hidden>Sync</button>
+        <button type="button" id="settings-btn" class="btn btn-secondary">Settings</button>
+        <button type="button" id="new-note-btn" class="btn btn-primary">New Note</button>
+        <button type="button" id="theme-toggle-btn" class="btn btn-secondary" aria-pressed="false">Dark theme</button>
+      </div>
+    </div>
+  </header>
+
+  <nav aria-label="Vault filters" class="filter-nav">
+    <div class="filter-inner">
+      <form id="search-form" role="search" class="search-form">
+        <div class="field field-search">
+          <label for="search-input">Search vault</label>
+          <div class="search-input-row">
+            <input
+              id="search-input"
+              name="q"
+              type="search"
+              autocomplete="off"
+              placeholder="Titles, tags, notes, or PDF text"
+            >
+            <button type="submit" id="search-submit-btn" class="btn btn-primary">Search</button>
+            <button type="button" id="clear-filters-btn" class="btn btn-secondary">Clear</button>
+          </div>
+        </div>
+      </form>
+
+      <div class="filter-selects">
+        <div class="field">
+          <label for="folder-filter">Folder</label>
+          <select id="folder-filter" name="folder">
+            <option value="">All folders</option>
+            <option value="/">Vault root (/)</option>
+            <option value="Home">Home</option>
+            <option value="Personal IDs">Personal IDs</option>
+            <option value="Taxes">Taxes</option>
+            <option value="Travel">Travel</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tag-filter">Tag</label>
+          <select id="tag-filter" name="tag">
+            <option value="">All tags</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <main id="main-content" tabindex="-1" class="workspace">
+    <p id="live-status" class="status-bar" role="status" aria-live="polite" aria-atomic="true">
+      Loading offline vault…
+    </p>
+
+    <div class="workspace-grid">
+      <section class="doc-list-pane" aria-labelledby="results-heading">
+        <h2 id="results-heading" class="pane-heading">
+          Documents (<span id="doc-count">0</span>)
+        </h2>
+        <p id="doc-list-empty" class="empty-hint" hidden>
+          No matching documents found. Try clearing your search or filters, or select New Note to add one.
+        </p>
+        <ul id="doc-list" class="doc-list"></ul>
+      </section>
+
+      <section class="reader-pane" aria-labelledby="reader-heading">
+        <div class="reader-header">
+          <div class="reader-title-group">
+            <h2 id="reader-heading" class="doc-title" tabindex="-1">Select a document</h2>
+            <div id="doc-meta" class="doc-meta" hidden></div>
+          </div>
+          <div id="reader-actions" class="reader-actions" hidden>
+            <button type="button" id="edit-btn" class="btn btn-secondary" hidden>Edit Note</button>
+            <button type="button" id="download-md-btn" class="btn btn-secondary" hidden>Download .md</button>
+            <button type="button" id="delete-doc-btn" class="btn btn-secondary" hidden>Delete</button>
+          </div>
+        </div>
+
+        <div id="reader-empty" class="reader-empty">
+          <p>
+            Choose a Markdown note, PDF, or image from the document list to read it offline,
+            or select <strong>New Note</strong> to create a note or import local files.
+          </p>
+        </div>
+
+        <div id="reader-content" class="reader-content" hidden>
+          <div id="doc-read-view" class="doc-read-view">
+            <div id="doc-markdown-body" class="markdown-body" hidden></div>
+
+            <div id="doc-pdf-view" class="pdf-view" hidden>
+              <div class="pdf-actions">
+                <a
+                  id="open-pdf-link"
+                  class="btn btn-primary"
+                  href="#main-content"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >Open PDF</a>
+                <a
+                  id="download-pdf-link"
+                  class="btn btn-secondary"
+                  href="#main-content"
+                  download
+                >Download PDF</a>
+              </div>
+              <p id="pdf-blob-missing-note" class="field-hint" hidden>
+                The PDF binary file is not cached locally yet. Sync with Google Drive or re-import the file to open or download it.
+              </p>
+
+              <div id="pdf-text-section" class="pdf-text-section">
+                <h3 class="sub-heading">Extracted searchable text</h3>
+                <p id="pdf-text-empty" class="field-hint" hidden>
+                  No embedded text could be extracted from this PDF. Use Open PDF or Download PDF above to view the original document.
+                </p>
+                <div id="pdf-text-content" class="plain-text-view" tabindex="0"></div>
+              </div>
+
+              <div id="pdf-frame-wrap" class="pdf-frame-wrap" hidden>
+                <h3 class="sub-heading">Inline PDF preview</h3>
+                <iframe
+                  id="doc-pdf-frame"
+                  class="pdf-frame"
+                  title="PDF preview"
+                  src="about:blank"
+                ></iframe>
+              </div>
+            </div>
+
+            <div id="doc-image-view" class="image-view-wrap" hidden>
+              <div class="pdf-actions">
+                <a
+                  id="download-image-link"
+                  class="btn btn-secondary"
+                  href="#main-content"
+                  download
+                >Download image</a>
+              </div>
+              <figure class="image-view">
+                <img id="doc-image" class="doc-image" src="" alt="">
+                <figcaption id="doc-image-caption" class="doc-image-caption"></figcaption>
+              </figure>
+            </div>
+          </div>
+
+          <div id="doc-edit-view" class="doc-edit-view" hidden>
+            <form id="edit-form" class="edit-form">
+              <div class="field">
+                <label for="edit-textarea">Markdown content</label>
+                <p id="edit-hint" class="field-hint">
+                  Edit raw Markdown including YAML frontmatter. Saving updates your local offline vault immediately.
+                </p>
+                <textarea
+                  id="edit-textarea"
+                  name="content"
+                  rows="18"
+                  aria-describedby="edit-hint"
+                  spellcheck="true"
+                ></textarea>
+              </div>
+
+              <div id="edit-privacy-alert" class="privacy-alert" role="alert" hidden>
+                <p class="privacy-alert-title">Privacy check flagged potential reference patterns</p>
+                <p class="privacy-alert-desc">
+                  Review these redacted matches before saving or syncing to cloud storage. Store passwords and government IDs in a dedicated password manager.
+                </p>
+                <ul id="edit-privacy-list" class="privacy-findings-list"></ul>
+                <label class="checkbox-label" for="edit-privacy-confirm">
+                  <input type="checkbox" id="edit-privacy-confirm">
+                  <span>I understand this note contains flagged reference patterns and want to save it locally</span>
+                </label>
+              </div>
+
+              <div id="edit-error" class="inline-error" role="alert" hidden></div>
+
+              <div class="form-actions">
+                <button type="submit" id="save-note-btn" class="btn btn-primary">Save Note</button>
+                <button type="button" id="cancel-edit-btn" class="btn btn-secondary">Cancel</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <p>Reference Vault PWA • v0.3.0 • Offline-First • Zero Backend</p>
+    <p class="footer-note">
+      Keep passwords, recovery codes, and sensitive government IDs in a dedicated password manager.
+    </p>
+  </footer>
+
+  <!-- Native Modal Dialog 1: New Note or Import Files -->
+  <dialog id="new-note-dialog" class="modal-dialog" aria-labelledby="new-note-title">
+    <div class="dialog-surface">
+      <div class="dialog-header">
+        <h2 id="new-note-title" class="dialog-title">New Note or Import Files</h2>
+        <button type="button" id="close-new-note-btn" class="btn btn-secondary">Close</button>
+      </div>
+
+      <form id="new-note-form" class="dialog-form">
+        <div class="field">
+          <label for="new-note-title-input">Title</label>
+          <input
+            id="new-note-title-input"
+            name="title"
+            type="text"
+            required
+            autocomplete="off"
+            placeholder="e.g. Boiler Service Checklist"
+          >
+        </div>
+
+        <div class="field">
+          <label for="new-note-folder-select">Folder</label>
+          <select id="new-note-folder-select" name="folder">
+            <option value="/">Vault root (/)</option>
+            <option value="Home">Home</option>
+            <option value="Personal IDs">Personal IDs</option>
+            <option value="Taxes">Taxes</option>
+            <option value="Travel">Travel</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="new-note-tags-input">Tags (comma-separated)</label>
+          <input
+            id="new-note-tags-input"
+            name="tags"
+            type="text"
+            autocomplete="off"
+            placeholder="e.g. home, maintenance"
+          >
+        </div>
+
+        <div class="field">
+          <label for="new-note-summary-input">Summary (optional)</label>
+          <input
+            id="new-note-summary-input"
+            name="summary"
+            type="text"
+            autocomplete="off"
+            placeholder="Short one-line summary for _index.md"
+          >
+        </div>
+
+        <div class="field">
+          <label for="new-note-body-input">Note body (Markdown)</label>
+          <textarea
+            id="new-note-body-input"
+            name="body"
+            rows="6"
+            placeholder="Write your note in plain Markdown…"
+          ></textarea>
+        </div>
+
+        <div id="new-note-privacy-alert" class="privacy-alert" role="alert" hidden>
+          <p class="privacy-alert-title">Privacy check flagged potential reference patterns</p>
+          <p class="privacy-alert-desc">
+            Review these redacted matches before saving.
+          </p>
+          <ul id="new-note-privacy-list" class="privacy-findings-list"></ul>
+          <label class="checkbox-label" for="new-note-privacy-confirm">
+            <input type="checkbox" id="new-note-privacy-confirm">
+            <span>I understand this note contains flagged reference patterns and want to save it locally</span>
+          </label>
+        </div>
+
+        <div id="new-note-error" class="inline-error" role="alert" hidden></div>
+
+        <div class="form-actions">
+          <button type="submit" id="create-note-submit-btn" class="btn btn-primary">Create Note</button>
+          <button type="button" id="cancel-new-note-btn" class="btn btn-secondary">Cancel</button>
+        </div>
+      </form>
+
+      <div class="dialog-divider">
+        <h3 class="dialog-subheading">Import local files</h3>
+        <p class="field-hint">
+          Add local Markdown (<code>.md</code>, <code>.txt</code>), <code>.pdf</code>, or image files into the folder selected above.
+        </p>
+        <div class="file-picker">
+          <input
+            id="dialog-file-input"
+            type="file"
+            multiple
+            accept=".md,.txt,.pdf,image/*"
+            class="sr-only sr-only-input"
+          >
+          <label for="dialog-file-input" class="btn btn-secondary file-upload-label">
+            Choose local files (.md, .pdf, images)
+          </label>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog 2: Settings & Google Drive Sync -->
+  <dialog id="settings-dialog" class="modal-dialog" aria-labelledby="settings-title">
+    <div class="dialog-surface">
+      <div class="dialog-header">
+        <h2 id="settings-title" class="dialog-title">Settings &amp; Sync</h2>
+        <button type="button" id="close-settings-btn" class="btn btn-secondary">Close</button>
+      </div>
+
+      <section class="dialog-section" aria-labelledby="drive-sync-heading">
+        <h3 id="drive-sync-heading" class="dialog-subheading">Google Drive Sync</h3>
+        <p id="drive-status-text" class="field-hint">
+          Not connected. Your notes stay offline on this device until you connect Google Drive.
+        </p>
+        <p id="last-sync-text" class="field-hint" hidden></p>
+
+        <form id="settings-form" class="dialog-form">
+          <div class="field">
+            <label for="google-client-id-input">Google OAuth Client ID</label>
+            <p id="client-id-hint" class="field-hint">
+              Stored locally as a preference. OAuth access tokens stay in memory only and are never saved to disk.
+            </p>
+            <input
+              id="google-client-id-input"
+              name="googleClientId"
+              type="text"
+              autocomplete="off"
+              aria-describedby="client-id-hint"
+              placeholder="1234567890-xxxx.apps.googleusercontent.com"
+            >
+          </div>
+
+          <div class="field">
+            <label for="vault-folder-name-input">Drive vault folder name</label>
+            <input
+              id="vault-folder-name-input"
+              name="vaultFolderName"
+              type="text"
+              autocomplete="off"
+              value="Reference Vault"
+            >
+          </div>
+
+          <label class="checkbox-label" for="sync-index-checkbox">
+            <input type="checkbox" id="sync-index-checkbox" checked>
+            <span>Keep _index.md updated on Drive</span>
+          </label>
+
+          <div id="settings-error" class="inline-error" role="alert" hidden></div>
+          <div id="settings-feedback" class="inline-info" hidden></div>
+
+          <div id="sync-blocked-alert" class="privacy-alert" role="alert" hidden>
+            <p class="privacy-alert-title">Sensitive notes were skipped during Drive upload</p>
+            <p class="privacy-alert-desc">
+              These local notes matched privacy rules and remained local-only:
+            </p>
+            <ul id="sync-blocked-list" class="privacy-findings-list"></ul>
+          </div>
+
+          <div class="form-actions">
+            <button type="button" id="connect-drive-btn" class="btn btn-primary">Connect Google Drive</button>
+            <button type="button" id="settings-sync-btn" class="btn btn-primary" hidden>Sync Now</button>
+            <button type="button" id="disconnect-drive-btn" class="btn btn-secondary" hidden>Disconnect</button>
+            <button type="submit" id="save-settings-btn" class="btn btn-secondary">Save Settings</button>
+          </div>
+        </form>
+
+        <details id="oauth-guide-details" class="setup-details">
+          <summary class="setup-summary">
+            How to create a free personal Google OAuth Client ID (5 min)
+          </summary>
+          <div class="setup-details-body">
+            <p>
+              Reference Vault has no backend server. Creating your own free personal OAuth Client ID lets your browser talk directly to your own Google Drive folder.
+            </p>
+            <ol class="setup-steps">
+              <li>Open Google Cloud Console and create a personal project (no billing account required).</li>
+              <li>Go to <strong>APIs &amp; Services → Library</strong> and enable the <strong>Google Drive API</strong>.</li>
+              <li>Go to <strong>OAuth consent screen</strong>, choose <strong>External</strong>, keep publishing status in <strong>Testing</strong>, and add your own Google email under <strong>Test users</strong>.</li>
+              <li>Go to <strong>Credentials → Create Credentials → OAuth client ID</strong> and select <strong>Web application</strong>.</li>
+              <li>
+                Under <strong>Authorized JavaScript origins</strong>, add:
+                <code id="origin-display">https://cdpatnoe.github.io</code>
+                <span id="pages-origin-note"> (and <code>https://cdpatnoe.github.io</code> when deployed on GitHub Pages)</span>.
+              </li>
+              <li>Copy the generated Client ID and paste it into the <strong>Google OAuth Client ID</strong> field above, then choose <strong>Connect Google Drive</strong>.</li>
+            </ol>
+          </div>
+        </details>
+      </section>
+
+      <section class="dialog-section dialog-divider" aria-labelledby="local-tools-heading">
+        <h3 id="local-tools-heading" class="dialog-subheading">Local &amp; Offline Tools</h3>
+        <p class="field-hint">
+          Manage your local browser vault offline, create portable JSON backups, or download a plain Markdown index.
+        </p>
+        <div class="tools-actions">
+          <div class="file-picker">
+            <input
+              id="settings-import-files-input"
+              type="file"
+              multiple
+              accept=".md,.txt,.pdf,image/*"
+              class="sr-only sr-only-input"
+            >
+            <label for="settings-import-files-input" class="btn btn-secondary file-upload-label">
+              Import Local Files (.md / .pdf)
+            </label>
+          </div>
+
+          <button type="button" id="export-backup-btn" class="btn btn-secondary">
+            Export Offline Backup (.json)
+          </button>
+
+          <div class="file-picker">
+            <input
+              id="import-backup-input"
+              type="file"
+              accept=".json,application/json"
+              class="sr-only sr-only-input"
+            >
+            <label for="import-backup-input" class="btn btn-secondary file-upload-label">
+              Import Backup (.json)
+            </label>
+          </div>
+
+          <button type="button" id="download-index-btn" class="btn btn-secondary">
+            Download _index.md
+          </button>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

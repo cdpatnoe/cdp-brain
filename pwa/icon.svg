@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Reference Vault icon">
+  <defs>
+    <linearGradient id="rv-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e3a8a"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="104" fill="url(#rv-bg)"/>
+  <!-- Back archival folder body with tab (maskable safe zone) -->
+  <path d="M104 164c0-18 14-32 32-32h86c11 0 21 5 27 14l14 20h113c18 0 32 14 32 32v162c0 18-14 32-32 32H136c-18 0-32-14-32-32V164z" fill="#93c5fd"/>
+  <!-- Document sheet tucked inside the folder -->
+  <rect x="148" y="176" width="216" height="176" rx="16" fill="#ffffff"/>
+  <rect x="180" y="206" width="128" height="16" rx="8" fill="#1e3a8a"/>
+  <rect x="180" y="236" width="152" height="12" rx="6" fill="#64748b"/>
+  <!-- Front vault folder flap -->
+  <path d="M104 268c0-14 11-24 24-24h256c13 0 24 10 24 24v92c0 18-14 32-32 32H136c-18 0-32-14-32-32v-92z" fill="#eff6ff"/>
+  <!-- Minimalist archival clasp / emblem on front flap -->
+  <rect x="216" y="294" width="80" height="48" rx="12" fill="#1d4ed8"/>
+  <circle cx="256" cy="314" r="9" fill="#ffffff"/>
+  <rect x="251" y="318" width="10" height="14" rx="4" fill="#ffffff"/>
+</svg>
