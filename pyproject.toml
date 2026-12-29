@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "refvault"
-version = "0.4.0"
+version = "0.5.0"
 description = "Lightweight, offline-first personal reference vault for plain .txt notes and PDFs (SQLite FTS5 CLI + accessible PWA)."
 readme = "README.md"
 requires-python = ">=3.11"

@@ -1,0 +1,695 @@
+/**
+ * Client-only Notion export importer (.zip or unzipped folder) for Reference Vault PWA.
+ *
+ * Converts Notion Markdown + CSV exports into ultra-minimal headerless plain `.txt`
+ * notes with inline `#tags`, copies original `.pdf` and image attachments beside
+ * notes, strips Notion's trailing 32-hex UUID suffixes, and runs a mandatory
+ * dry-run preview + `scanSensitive()` privacy gate before writing anything.
+ *
+ * Zero external dependencies — uses native `DecompressionStream('deflate-raw')`
+ * for standard ZIP files (including Notion's nested zip-inside-zip exports).
+ */
+
+import {
+  extractInlineTags,
+  extractSummary,
+  getTitleFromRelPath,
+  parsePlainNote,
+  stripControlChars,
+} from './notes.js';
+import { extractPdfTextFromBuffer } from './pdfText.js';
+import { scanSensitive } from './privacy.js';
+
+const NOTION_UUID_RE = /\s+[0-9a-fA-F]{32}$/;
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic']);
+const PDF_EXTS = new Set(['.pdf']);
+const ATTACHMENT_EXTS = new Set([...IMAGE_EXTS, ...PDF_EXTS]);
+const NOTE_EXTS = new Set(['.md', '.markdown', '.txt']);
+
+const EXT_TO_MIME = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.heic': 'image/heic',
+};
+
+const MAX_ZIP_ENTRIES = 2000;
+const MAX_TOTAL_BYTES = 150 * 1024 * 1024; // 150 MB safety cap against zip bombs
+const MAX_NESTED_ZIP_DEPTH = 2;
+
+const textDecoder = new TextDecoder('utf-8', { fatal: false });
+
+/**
+ * Strip Notion's trailing 32-hex-character UUID suffix from a filename or folder name.
+ *
+ * @param {string} name
+ * @returns {string}
+ */
+export function stripNotionUuid(name) {
+  const raw = String(name ?? '').trim();
+  if (!raw) return '';
+  const dotIdx = raw.lastIndexOf('.');
+  if (dotIdx > 0) {
+    const stem = raw.slice(0, dotIdx);
+    const ext = raw.slice(dotIdx);
+    const cleanedStem = stem.replace(NOTION_UUID_RE, '').trim() || stem;
+    return `${cleanedStem}${ext}`;
+  }
+  return raw.replace(NOTION_UUID_RE, '').trim() || raw;
+}
+
+function sanitizeSegment(raw) {
+  const cleaned = stripControlChars(String(raw ?? ''))
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+/, '');
+  return cleaned;
+}
+
+function sanitizeFilenameWithExt(rawName, forceExt = '') {
+  const stripped = stripNotionUuid(rawName);
+  const dotIdx = stripped.lastIndexOf('.');
+  const rawStem = dotIdx > 0 ? stripped.slice(0, dotIdx) : stripped;
+  const origExt = dotIdx > 0 ? stripped.slice(dotIdx).toLowerCase() : '';
+  const stem = sanitizeSegment(rawStem) || 'Untitled Note';
+  const ext = forceExt || origExt;
+  return `${stem}${ext}`;
+}
+
+function getExt(path) {
+  const name = path.split('/').pop() || '';
+  const dotIdx = name.lastIndexOf('.');
+  return dotIdx > 0 ? name.slice(dotIdx).toLowerCase() : '';
+}
+
+function normalizePosixPath(rawPath) {
+  const parts = String(rawPath ?? '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const safe = [];
+  for (const part of parts) {
+    if (part === '.' || part === '..') return '';
+    if (part === '__MACOSX' || part.startsWith('.')) return '';
+    safe.push(part);
+  }
+  return safe.join('/');
+}
+
+/**
+ * Strip a single shared wrapper folder when every entry sits inside one root
+ * directory (typical of unzipped Notion exports).
+ */
+function stripCommonTopFolder(entries) {
+  if (entries.length === 0) return entries;
+  const firstSegments = new Set();
+  let allNested = true;
+  for (const entry of entries) {
+    const slashIdx = entry.path.indexOf('/');
+    if (slashIdx === -1) {
+      allNested = false;
+      break;
+    }
+    firstSegments.add(entry.path.slice(0, slashIdx));
+  }
+  if (!allNested || firstSegments.size !== 1) {
+    return entries;
+  }
+  const prefix = `${Array.from(firstSegments)[0]}/`;
+  return entries
+    .map((entry) => ({
+      ...entry,
+      path: entry.path.slice(prefix.length),
+    }))
+    .filter((entry) => entry.path.length > 0);
+}
+
+async function inflateRawBytes(compressedBytes) {
+  if (typeof globalThis.DecompressionStream !== 'function') {
+    throw new Error('This browser does not support built-in ZIP decompression. Unzip the export and use Import Notion Folder instead.');
+  }
+  const ds = new globalThis.DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(compressedBytes).then(() => writer.close());
+  const chunks = [];
+  const reader = ds.readable.getReader();
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_TOTAL_BYTES) {
+        throw new Error('ZIP entry exceeds maximum safe size limit.');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await writePromise.catch(() => {});
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Parse a standard ZIP archive into normalized `{ path, bytes, mtimeMs }` entries,
+ * automatically unwrapping Notion's nested `.zip`-inside-`.zip` structure.
+ *
+ * @param {ArrayBuffer | Uint8Array} buffer
+ * @param {number} [depth=0]
+ * @returns {Promise<Array<{ path: string, bytes: Uint8Array, mtimeMs: number }>>}
+ */
+export async function readZipEntries(buffer, depth = 0) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from tail.
+  const minOffset = Math.max(0, bytes.byteLength - 65557);
+  let eocdOffset = -1;
+  for (let i = bytes.byteLength - 22; i >= minOffset; i -= 1) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('File is not a valid ZIP archive.');
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const centralDirSize = view.getUint32(eocdOffset + 12, true);
+  const centralDirOffset = view.getUint32(eocdOffset + 16, true);
+
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP archive has too many entries (${totalEntries} > ${MAX_ZIP_ENTRIES}).`);
+  }
+  if (centralDirOffset + centralDirSize > bytes.byteLength) {
+    throw new Error('ZIP central directory is truncated or corrupted.');
+  }
+
+  const entries = [];
+  let cursor = centralDirOffset;
+  let totalUncompressed = 0;
+
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (cursor + 46 > bytes.byteLength || view.getUint32(cursor, true) !== 0x02014b50) {
+      throw new Error('Invalid ZIP central directory header.');
+    }
+    const flags = view.getUint16(cursor + 8, true);
+    const method = view.getUint16(cursor + 10, true);
+    const compressedSize = view.getUint32(cursor + 20, true);
+    const uncompressedSize = view.getUint32(cursor + 24, true);
+    const nameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    const localHeaderOffset = view.getUint32(cursor + 42, true);
+
+    const rawNameBytes = bytes.subarray(cursor + 46, cursor + 46 + nameLen);
+    const rawName = textDecoder.decode(rawNameBytes);
+    cursor += 46 + nameLen + extraLen + commentLen;
+
+    if (rawName.endsWith('/')) continue; // directory entry
+    const cleanPath = normalizePosixPath(rawName);
+    if (!cleanPath) continue;
+
+    if (flags & 0x1) {
+      throw new Error(`Encrypted ZIP entry cannot be imported: ${cleanPath}`);
+    }
+
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > MAX_TOTAL_BYTES) {
+      throw new Error('ZIP archive exceeds maximum safe uncompressed size (150 MB).');
+    }
+
+    if (
+      localHeaderOffset + 30 > bytes.byteLength ||
+      view.getUint32(localHeaderOffset, true) !== 0x04034b50
+    ) {
+      throw new Error(`Corrupted local header for ZIP entry: ${cleanPath}`);
+    }
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > bytes.byteLength) {
+      throw new Error(`Truncated data for ZIP entry: ${cleanPath}`);
+    }
+
+    const compressedSlice = bytes.subarray(dataStart, dataEnd);
+    let dataBytes;
+    if (method === 0) {
+      dataBytes = new Uint8Array(compressedSlice);
+    } else if (method === 8) {
+      dataBytes = await inflateRawBytes(compressedSlice);
+    } else {
+      throw new Error(`Unsupported ZIP compression method (${method}) for ${cleanPath}`);
+    }
+
+    // Automatically unwrap Notion's nested Export-*.zip inside the outer zip.
+    if (cleanPath.toLowerCase().endsWith('.zip') && depth < MAX_NESTED_ZIP_DEPTH) {
+      const nested = await readZipEntries(dataBytes, depth + 1);
+      entries.push(...nested);
+    } else {
+      entries.push({ path: cleanPath, bytes: dataBytes, mtimeMs: Date.now() });
+    }
+  }
+
+  return depth === 0 ? stripCommonTopFolder(entries) : entries;
+}
+
+/**
+ * Convert a browser `FileList` (from `<input webkitdirectory>`) into normalized
+ * `{ path, bytes, mtimeMs }` entries.
+ *
+ * @param {FileList | Array<File>} fileList
+ * @returns {Promise<Array<{ path: string, bytes: Uint8Array, mtimeMs: number }>>}
+ */
+export async function readFolderEntries(fileList) {
+  const entries = [];
+  let totalBytes = 0;
+  for (const file of Array.from(fileList || [])) {
+    const rawRel = file.webkitRelativePath || file.name || '';
+    const cleanPath = normalizePosixPath(rawRel);
+    if (!cleanPath) continue;
+    totalBytes += Number(file.size || 0);
+    if (totalBytes > MAX_TOTAL_BYTES) {
+      throw new Error('Selected folder exceeds maximum safe import size (150 MB).');
+    }
+    const ab = await file.arrayBuffer();
+    entries.push({
+      path: cleanPath,
+      bytes: new Uint8Array(ab),
+      mtimeMs: Number(file.lastModified) || Date.now(),
+    });
+  }
+  return stripCommonTopFolder(entries);
+}
+
+/**
+ * Minimal RFC-4180 CSV parser (handles quoted fields, commas inside quotes,
+ * and escaped `""` quotes) for Notion database metadata exports.
+ *
+ * @param {string} csvText
+ * @returns {Array<Record<string, string>>}
+ */
+export function parseCsv(csvText) {
+  const text = stripControlChars(String(csvText ?? '')).replace(/\r\n?/g, '\n');
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  if (rows.length < 2) return [];
+  const headers = rows[0].map((h) => h.trim().toLowerCase());
+  const records = [];
+  for (let r = 1; r < rows.length; r += 1) {
+    const cells = rows[r];
+    if (cells.every((c) => !c.trim())) continue;
+    const obj = {};
+    for (let c = 0; c < headers.length; c += 1) {
+      if (headers[c]) {
+        obj[headers[c]] = (cells[c] || '').trim();
+      }
+    }
+    records.push(obj);
+  }
+  return records;
+}
+
+function collectCsvTagsByTitle(entries) {
+  const map = new Map();
+  for (const entry of entries) {
+    if (getExt(entry.path) !== '.csv') continue;
+    const text = textDecoder.decode(entry.bytes);
+    const records = parseCsv(text);
+    for (const rec of records) {
+      const titleKey = (rec.name || rec.title || rec.page || '').trim().toLowerCase();
+      if (!titleKey) continue;
+      const rawTags = rec.tags || rec.tag || rec.labels || rec.category || '';
+      if (!rawTags) continue;
+      const tags = rawTags
+        .split(/[,;]/)
+        .map((t) =>
+          t
+            .trim()
+            .replace(/^#+/, '')
+            .replace(/\s+/g, '-')
+            .replace(/[^A-Za-z0-9_-]/g, '')
+        )
+        .filter((t) => /^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(t));
+      if (tags.length > 0) {
+        const existing = map.get(titleKey) || [];
+        map.set(titleKey, [...existing, ...tags]);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Convert Notion Markdown text into clean headerless plain text, converting
+ * relative attachment links into `Attachment: <filename>` lines.
+ *
+ * @param {string} mdText
+ * @param {Map<string, string>} attachmentNameMap
+ * @returns {string}
+ */
+export function notionMarkdownToPlainText(mdText, attachmentNameMap = new Map()) {
+  let text = stripControlChars(String(mdText ?? '')).replace(/\r\n?/g, '\n');
+
+  // Strip optional YAML frontmatter if present.
+  if (text.startsWith('---\n')) {
+    const closeIdx = text.indexOf('\n---\n', 4);
+    if (closeIdx !== -1) {
+      text = text.slice(closeIdx + 5);
+    }
+  }
+
+  // Convert Markdown image/attachment links `![alt](target)` and `[label](target)`.
+  text = text.replace(/!?\[([^\]]*)\]\(([^)]+)\)/g, (_match, label, rawTarget) => {
+    const target = rawTarget.trim().replace(/^<|>$/g, '');
+    if (/^(https?:|mailto:)/i.test(target)) {
+      return label && label !== target ? `${label} (${target})` : target;
+    }
+    let decoded = target;
+    try {
+      decoded = decodeURIComponent(target);
+    } catch {
+      decoded = target;
+    }
+    const base = decoded.split('/').pop() || decoded;
+    const mapped =
+      attachmentNameMap.get(decoded.toLowerCase()) ||
+      attachmentNameMap.get(base.toLowerCase()) ||
+      stripNotionUuid(base);
+    if (ATTACHMENT_EXTS.has(getExt(mapped))) {
+      return `Attachment: ${mapped}`;
+    }
+    return label || stripNotionUuid(base);
+  });
+
+  // Remove ATX heading markers (`# Heading` -> `Heading`) while keeping inline `#tags`.
+  text = text.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');
+  // Remove code fence delimiters while keeping code contents.
+  text = text.replace(/^[ \t]*```[^\n]*\n?/gm, '');
+  // Clean blockquote prefixes.
+  text = text.replace(/^[ \t]*>[ \t]?/gm, '');
+  // Clean bold/italic/strikethrough/inline-code wrappers.
+  text = text.replace(/\*\*([^*]+)\*\*/g, '$1');
+  text = text.replace(/__([^_]+)__/g, '$1');
+  text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1$2');
+  text = text.replace(/~~([^~]+)~~/g, '$1');
+  text = text.replace(/`([^`\n]+)`/g, '$1');
+  // Normalize excessive blank lines.
+  text = text.replace(/\n{3,}/g, '\n\n').trim();
+  return text;
+}
+
+function cleanFolderPath(rawDir) {
+  if (!rawDir) return '/';
+  const cleaned = rawDir
+    .split('/')
+    .map((seg) => sanitizeSegment(stripNotionUuid(seg)))
+    .filter(Boolean);
+  return cleaned.length > 0 ? cleaned.join('/') : '/';
+}
+
+function allocateUniquePath(folder, filename, usedPaths) {
+  const cleanFolder = !folder || folder === '/' ? '' : folder;
+  const dotIdx = filename.lastIndexOf('.');
+  const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+  const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+
+  let candidate = cleanFolder ? `${cleanFolder}/${filename}` : filename;
+  let n = 2;
+  while (usedPaths.has(candidate.toLowerCase())) {
+    const numbered = `${stem}-${n}${ext}`;
+    candidate = cleanFolder ? `${cleanFolder}/${numbered}` : numbered;
+    n += 1;
+  }
+  usedPaths.add(candidate.toLowerCase());
+  return candidate;
+}
+
+/**
+ * Build a safe dry-run Notion import plan (writes nothing to IndexedDB).
+ *
+ * @param {Array<{ path: string, bytes: Uint8Array, mtimeMs?: number }>} entries
+ * @param {Iterable<string>} [existingPaths=[]]
+ * @returns {{
+ *   notes: Array<{ sourcePath: string, destRelPath: string, folder: string, title: string, tags: string[], plainText: string, mtimeMs: number, sensitiveFindings: Array<object> }>,
+ *   attachments: Array<{ sourcePath: string, destRelPath: string, folder: string, format: string, bytes: Uint8Array, mtimeMs: number, sensitiveFindings: Array<object> }>,
+ *   sensitiveNotes: Array<object>,
+ *   skippedFiles: string[],
+ *   warnings: string[]
+ * }}
+ */
+export function planNotionImport(entries, existingPaths = []) {
+  const usedPaths = new Set(Array.from(existingPaths, (p) => String(p).toLowerCase()));
+  const csvTagsByTitle = collectCsvTagsByTitle(entries);
+
+  const rawAttachments = [];
+  const rawNotes = [];
+  const skippedFiles = [];
+  const warnings = [];
+
+  for (const entry of entries) {
+    const ext = getExt(entry.path);
+    if (ext === '.csv') {
+      continue;
+    }
+    if (NOTE_EXTS.has(ext)) {
+      rawNotes.push(entry);
+    } else if (ATTACHMENT_EXTS.has(ext)) {
+      rawAttachments.push(entry);
+    } else {
+      skippedFiles.push(entry.path);
+    }
+  }
+
+  // Plan attachments first so note link rewriting knows their clean filenames.
+  const attachmentNameMap = new Map();
+  const attachments = [];
+  for (const entry of rawAttachments) {
+    const slashIdx = entry.path.lastIndexOf('/');
+    const rawDir = slashIdx === -1 ? '' : entry.path.slice(0, slashIdx);
+    const rawFile = slashIdx === -1 ? entry.path : entry.path.slice(slashIdx + 1);
+
+    const folder = cleanFolderPath(rawDir);
+    const cleanFile = sanitizeFilenameWithExt(rawFile);
+    const destRelPath = allocateUniquePath(folder, cleanFile, usedPaths);
+    const destFilename = destRelPath.split('/').pop();
+
+    attachmentNameMap.set(entry.path.toLowerCase(), destFilename);
+    attachmentNameMap.set(rawFile.toLowerCase(), destFilename);
+
+    const sensitiveFindings = scanSensitive('', destRelPath);
+    attachments.push({
+      sourcePath: entry.path,
+      destRelPath,
+      folder,
+      format: getExt(destRelPath),
+      bytes: entry.bytes,
+      mtimeMs: entry.mtimeMs || Date.now(),
+      sensitiveFindings,
+    });
+  }
+
+  const notes = [];
+  const sensitiveNotes = [];
+  for (const entry of rawNotes) {
+    const slashIdx = entry.path.lastIndexOf('/');
+    const rawDir = slashIdx === -1 ? '' : entry.path.slice(0, slashIdx);
+    const rawFile = slashIdx === -1 ? entry.path : entry.path.slice(slashIdx + 1);
+
+    const folder = cleanFolderPath(rawDir);
+    const cleanFile = sanitizeFilenameWithExt(rawFile, '.txt');
+    const destRelPath = allocateUniquePath(folder, cleanFile, usedPaths);
+    const title = getTitleFromRelPath(destRelPath);
+
+    const rawText = textDecoder.decode(entry.bytes);
+    let plainText = notionMarkdownToPlainText(rawText, attachmentNameMap);
+
+    // Merge Notion CSV tags as inline `#tags` if not already present.
+    const existingTagsLower = new Set(extractInlineTags(plainText).map((t) => t.toLowerCase()));
+    const csvTags = csvTagsByTitle.get(title.toLowerCase()) || [];
+    const toAppend = [];
+    for (const tag of csvTags) {
+      const lower = tag.toLowerCase();
+      if (!existingTagsLower.has(lower)) {
+        existingTagsLower.add(lower);
+        toAppend.push(`#${tag}`);
+      }
+    }
+    if (toAppend.length > 0) {
+      plainText = plainText ? `${plainText}\n\n${toAppend.join(' ')}` : toAppend.join(' ');
+    }
+
+    const tags = extractInlineTags(plainText);
+    const sensitiveFindings = scanSensitive(plainText, destRelPath);
+
+    const noteItem = {
+      sourcePath: entry.path,
+      destRelPath,
+      folder,
+      title,
+      tags,
+      plainText,
+      mtimeMs: entry.mtimeMs || Date.now(),
+      sensitiveFindings,
+    };
+    notes.push(noteItem);
+    if (sensitiveFindings.length > 0) {
+      sensitiveNotes.push(noteItem);
+    }
+  }
+
+  return {
+    notes,
+    attachments,
+    sensitiveNotes,
+    skippedFiles,
+    warnings,
+  };
+}
+
+/**
+ * Apply a previously generated dry-run Notion import plan into storage.
+ *
+ * Sensitive notes are skipped by default unless `allowSensitive === true`.
+ *
+ * @param {ReturnType<typeof planNotionImport>} plan
+ * @param {object} deps
+ * @param {boolean} [deps.allowSensitive=false]
+ * @param {(doc: object) => Promise<object>} deps.putDocument
+ * @param {(relPath: string, blob: Blob) => Promise<void>} deps.putBlob
+ * @param {(buf: ArrayBuffer) => Promise<string>} [deps.extractPdfText=extractPdfTextFromBuffer]
+ * @returns {Promise<{ importedNotes: number, importedAttachments: number, skippedSensitive: number, warnings: string[] }>}
+ */
+export async function applyNotionImportPlan(
+  plan,
+  {
+    allowSensitive = false,
+    putDocument,
+    putBlob,
+    extractPdfText = extractPdfTextFromBuffer,
+  }
+) {
+  let importedNotes = 0;
+  let importedAttachments = 0;
+  let skippedSensitive = 0;
+  const warnings = [...(plan.warnings || [])];
+
+  for (const item of plan.notes) {
+    if (item.sensitiveFindings.length > 0 && !allowSensitive) {
+      skippedSensitive += 1;
+      continue;
+    }
+    const doc = parsePlainNote(item.destRelPath, item.plainText, item.mtimeMs, {
+      dirty: true,
+      source: 'local',
+    });
+    await putDocument(doc);
+    importedNotes += 1;
+  }
+
+  for (const att of plan.attachments) {
+    let pdfText = '';
+    if (att.format === '.pdf') {
+      try {
+        const ab = att.bytes.buffer.slice(
+          att.bytes.byteOffset,
+          att.bytes.byteOffset + att.bytes.byteLength
+        );
+        pdfText = await extractPdfText(ab);
+      } catch (err) {
+        warnings.push(`Could not extract text from ${att.destRelPath}: ${err.message}`);
+      }
+    }
+
+    const pdfFindings = pdfText ? scanSensitive(pdfText, att.destRelPath) : att.sensitiveFindings;
+    if (pdfFindings.length > 0 && !allowSensitive) {
+      skippedSensitive += 1;
+      continue;
+    }
+
+    const mimeType = EXT_TO_MIME[att.format] || 'application/octet-stream';
+    const blob = new Blob([att.bytes], { type: mimeType });
+    await putBlob(att.destRelPath, blob);
+
+    const updated = new Date(att.mtimeMs || Date.now()).toISOString().slice(0, 10);
+    const summary =
+      att.format === '.pdf'
+        ? extractSummary(pdfText) || '(no embedded text)'
+        : 'Image attachment';
+
+    await putDocument({
+      relPath: att.destRelPath,
+      folder: att.folder,
+      title: getTitleFromRelPath(att.destRelPath),
+      tags: [],
+      format: att.format,
+      updated,
+      summary,
+      body: '',
+      pdfText,
+      size: att.bytes.byteLength,
+      mtimeMs: att.mtimeMs || Date.now(),
+      driveFileId: '',
+      driveModifiedTime: '',
+      dirty: true,
+      source: 'local',
+    });
+    importedAttachments += 1;
+  }
+
+  return {
+    importedNotes,
+    importedAttachments,
+    skippedSensitive,
+    warnings,
+  };
+}

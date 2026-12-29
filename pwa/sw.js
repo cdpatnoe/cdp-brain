@@ -1,5 +1,5 @@
 /* Reference Vault Offline-First PWA Service Worker */
-const CACHE_NAME = "refvault-pwa-v2";
+const CACHE_NAME = "refvault-pwa-v3";
 
 const APP_SHELL_ASSETS = [
   "./",
@@ -16,6 +16,7 @@ const APP_SHELL_ASSETS = [
   "./js/pdfText.js",
   "./js/storage.js",
   "./js/drive.js",
+  "./js/notionImport.js",
 ];
 
 const BYPASS_HOSTS = new Set([

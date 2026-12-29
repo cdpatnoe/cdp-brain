@@ -19,8 +19,9 @@ See [PLAN.md](PLAN.md), [ANTIGRAVITY_SPEC.md](ANTIGRAVITY_SPEC.md), and [AGENTS.
 Open **`https://cdpatnoe.github.io/reference-vault/`** in Chrome/Safari on any Mac or Chrome on Android:
 
 1. **Install to device:** Use **Add to Home Screen** (Android) or **Install / Add to Dock** (macOS). The Service Worker (`pwa/sw.js`) caches the app shell for instant offline launches.
-2. **Connect Google Drive (one-time per browser):** Click **Settings**, follow the built-in 5-step guide to paste your personal Google OAuth Client ID (Authorized JavaScript Origin: `https://cdpatnoe.github.io`), and click **Connect Google Drive → Sync Now**. OAuth tokens stay strictly in memory (never written to `localStorage` or IndexedDB), and a built-in privacy scanner warns before saving or uploading notes with sensitive reference patterns (`NI`, `UTR`, `passport`, `SSN`, `policy`).
-3. **Works offline immediately:** Browse/edit plain-text notes in IndexedDB, import local `.txt`/`.md`/`.pdf` files, or export a JSON backup without signing in.
+2. **Import from Notion in the browser:** Open **Settings → Import from Notion** and pick your Notion `Markdown & CSV` `.zip` (works on Android & macOS, including nested zips) or unzipped folder—always previews with redacted privacy checks before saving.
+3. **Connect Google Drive (one-time per browser):** Click **Settings**, follow the built-in 5-step guide to paste your personal Google OAuth Client ID (Authorized JavaScript Origin: `https://cdpatnoe.github.io`), and click **Connect Google Drive → Sync Now**. OAuth tokens stay strictly in memory (never written to `localStorage` or IndexedDB), and a built-in privacy scanner warns before saving or uploading notes with sensitive reference patterns (`NI`, `UTR`, `passport`, `SSN`, `policy`).
+4. **Works offline immediately:** Browse/edit plain-text notes in IndexedDB, import local `.txt`/`.md`/`.pdf`/image files, or export a JSON backup without signing in.
 
 ## Quick Start (Python CLI on macOS / Linux / Windows)
 

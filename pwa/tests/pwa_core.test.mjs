@@ -27,12 +27,21 @@ import {
   saveSettings,
   seedStarterVaultIfEmpty,
 } from '../js/storage.js';
+import { deflateRawSync } from 'node:zlib';
 import {
   disconnectGoogleDrive,
   getDriveAuthState,
   isDriveConnected,
   syncWithGoogleDrive,
 } from '../js/drive.js';
+import {
+  applyNotionImportPlan,
+  notionMarkdownToPlainText,
+  parseCsv,
+  planNotionImport,
+  readZipEntries,
+  stripNotionUuid,
+} from '../js/notionImport.js';
 
 // ---------------------------------------------------------------------------
 // Helper: Build minimal valid PDF buffers (uncompressed & FlateDecode)
@@ -870,3 +879,173 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
   assert.ok(sensitiveUpload);
   assert.ok(String(sensitiveUpload.body).includes('"mimeType":"text/plain"'));
 });
+
+// ---------------------------------------------------------------------------
+// 7. Browser Notion Importer (.zip, nested .zip, CSV tags, PDFs, privacy gate)
+// ---------------------------------------------------------------------------
+
+function buildTestZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data, compress = true } of entries) {
+    const nameBytes = new TextEncoder().encode(name);
+    const rawBytes = data instanceof Uint8Array ? data : new TextEncoder().encode(String(data));
+    const method = compress ? 8 : 0;
+    const payload = compress ? new Uint8Array(deflateRawSync(rawBytes)) : rawBytes;
+
+    const localHeader = new Uint8Array(30 + nameBytes.byteLength);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, method, true);
+    lv.setUint32(18, payload.byteLength, true);
+    lv.setUint32(22, rawBytes.byteLength, true);
+    lv.setUint16(26, nameBytes.byteLength, true);
+    localHeader.set(nameBytes, 30);
+
+    localParts.push(localHeader, payload);
+
+    const centralHeader = new Uint8Array(46 + nameBytes.byteLength);
+    const cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, method, true);
+    cv.setUint32(20, payload.byteLength, true);
+    cv.setUint32(24, rawBytes.byteLength, true);
+    cv.setUint16(28, nameBytes.byteLength, true);
+    cv.setUint32(42, offset, true);
+    centralHeader.set(nameBytes, 46);
+    centralParts.push(centralHeader);
+
+    offset += localHeader.byteLength + payload.byteLength;
+  }
+
+  const centralSize = centralParts.reduce((sum, p) => sum + p.byteLength, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+
+  const totalLen = offset + centralSize + eocd.byteLength;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const part of [...localParts, ...centralParts, eocd]) {
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
+  return out;
+}
+
+test('stripNotionUuid, parseCsv, and notionMarkdownToPlainText clean Notion exports', () => {
+  assert.equal(
+    stripNotionUuid('Boiler Manual 3a4b5c6d7e8f901234567890abcdef12.md'),
+    'Boiler Manual.md'
+  );
+  assert.equal(
+    stripNotionUuid('Home 3a4b5c6d7e8f901234567890abcdef12'),
+    'Home'
+  );
+
+  const rows = parseCsv('Name,Tags\n"Boiler Manual","home, boiler"\n');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].name, 'Boiler Manual');
+  assert.equal(rows[0].tags, 'home, boiler');
+
+  const plain = notionMarkdownToPlainText(
+    '# Boiler Manual\n\nHold **reset** dial. See [Warranty](Warranty%202026.pdf).\n',
+    new Map([['warranty 2026.pdf', 'Warranty 2026.pdf']])
+  );
+  assert.ok(plain.includes('Hold reset dial.'));
+  assert.ok(plain.includes('Attachment: Warranty 2026.pdf'));
+  assert.equal(plain.includes('# Boiler'), false);
+  assert.equal(plain.includes('**'), false);
+});
+
+test('readZipEntries unwraps nested Notion .zip, merges CSV tags, extracts PDFs, and enforces privacy gate', async () => {
+  _resetInMemoryStorageForTests();
+
+  const pdfBuf = new Uint8Array(
+    buildMinimalPdfBuffer('BT /F1 12 Tf 72 720 Td (Worcester Warranty Serial WB8811) Tj ET')
+  );
+  const innerZip = buildTestZip([
+    {
+      name: 'NotionExport/Home 11111111111111111111111111111111/Boiler Guide 22222222222222222222222222222222.md',
+      data: '# Boiler Guide\n\nCheck pressure dial monthly. [Manual](Boiler%20Warranty%2033333333333333333333333333333333.pdf)\n',
+      compress: true,
+    },
+    {
+      name: 'NotionExport/Home 11111111111111111111111111111111/Boiler Warranty 33333333333333333333333333333333.pdf',
+      data: pdfBuf,
+      compress: false,
+    },
+    {
+      name: 'NotionExport/Home 11111111111111111111111111111111/Notes 44444444444444444444444444444444.csv',
+      data: 'Name,Tags\n"Boiler Guide","home, heating"\n',
+      compress: true,
+    },
+    {
+      name: 'NotionExport/Taxes/Private NI.md',
+      data: 'National Insurance: QQ 12 34 56 C\n',
+      compress: true,
+    },
+  ]);
+
+  // Wrap inside an outer zip just like Notion's Export-xxxx.zip
+  const outerZip = buildTestZip([
+    { name: 'Export-Part-1.zip', data: innerZip, compress: false },
+    { name: '__MACOSX/._ignored', data: 'noise', compress: false },
+  ]);
+
+  const entries = await readZipEntries(outerZip);
+  const plan = planNotionImport(entries, []);
+
+  assert.equal(plan.notes.length, 2);
+  assert.equal(plan.attachments.length, 1);
+  assert.equal(plan.sensitiveNotes.length, 1);
+  assert.equal(plan.sensitiveNotes[0].destRelPath, 'Taxes/Private NI.txt');
+  assert.equal(
+    plan.sensitiveNotes[0].sensitiveFindings[0].redactedExcerpt.includes('QQ 12 34 56 C'),
+    false
+  );
+
+  // Apply with default allowSensitive: false -> safe note + PDF imported, sensitive skipped
+  const res1 = await applyNotionImportPlan(plan, {
+    allowSensitive: false,
+    putDocument,
+    putBlob,
+  });
+  assert.equal(res1.importedNotes, 1);
+  assert.equal(res1.importedAttachments, 1);
+  assert.equal(res1.skippedSensitive, 1);
+
+  const boilerDoc = await getDocument('Home/Boiler Guide.txt');
+  assert.ok(boilerDoc);
+  assert.equal(boilerDoc.format, '.txt');
+  assert.equal(boilerDoc.dirty, true);
+  assert.ok(boilerDoc.tags.includes('home'));
+  assert.ok(boilerDoc.tags.includes('heating'));
+  assert.ok(boilerDoc.body.includes('Attachment: Boiler Warranty.pdf'));
+
+  const pdfDoc = await getDocument('Home/Boiler Warranty.pdf');
+  assert.ok(pdfDoc);
+  assert.ok(pdfDoc.pdfText.includes('WB8811'));
+  assert.ok((await getBlob('Home/Boiler Warranty.pdf')) instanceof Blob);
+  assert.equal(await getDocument('Taxes/Private NI.txt'), null);
+
+  // Apply with explicit allowSensitive: true -> imports sensitive note too
+  const res2 = await applyNotionImportPlan(plan, {
+    allowSensitive: true,
+    putDocument,
+    putBlob,
+  });
+  assert.equal(res2.importedNotes, 2);
+  assert.equal(res2.skippedSensitive, 0);
+  assert.ok(await getDocument('Taxes/Private NI.txt'));
+});
+

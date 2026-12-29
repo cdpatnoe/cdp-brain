@@ -47,7 +47,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vault",
         description=(
-            "Reference Vault — offline-first plain-file Markdown/PDF vault "
+            "Reference Vault — offline-first plain-text (.txt) and PDF vault "
             "backed by local SQLite FTS5."
         ),
     )
@@ -58,7 +58,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # Phase 1: init
     init_parser = subparsers.add_parser(
         "init",
-        help="Verify/create starter folders, README.md, _index.md, FTS5 DB, and config.toml.",
+        help="Verify/create starter folders, README.txt, _index.md, FTS5 DB, and config.toml.",
     )
     init_parser.add_argument(
         "--vault",
@@ -87,7 +87,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # Phase 1: index
     index_parser = subparsers.add_parser(
         "index",
-        help="Incrementally index Markdown notes and PDFs and regenerate root _index.md.",
+        help="Incrementally index plain-text notes, PDFs, and legacy .md files and regenerate root _index.md.",
     )
     _add_common_vault_args(index_parser)
     index_parser.add_argument(
@@ -140,7 +140,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # Phase 2: add
     add_parser = subparsers.add_parser(
         "add",
-        help="Create a Markdown note with frontmatter or copy/move an attachment into the vault.",
+        help="Create a plain-text .txt note or copy/move an attachment into the vault.",
     )
     add_parser.add_argument("title", type=str, help="Human-readable title for the note or attachment.")
     add_parser.add_argument(
@@ -153,10 +153,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--tags",
         type=str,
         default="",
-        help="Comma-separated tags (e.g. home,boiler,maintenance).",
+        help="Comma-separated inline #tags (e.g. home,boiler,maintenance).",
     )
-    add_parser.add_argument("--summary", type=str, default="", help="Optional one-line summary.")
-    add_parser.add_argument("--body", type=str, default="", help="Optional Markdown body text.")
+    add_parser.add_argument("--summary", type=str, default="", help="Optional opening line.")
+    add_parser.add_argument("--body", type=str, default="", help="Optional plain-text body.")
     add_parser.add_argument(
         "--file",
         dest="file_path",

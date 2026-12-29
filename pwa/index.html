@@ -218,7 +218,7 @@
   </main>
 
   <footer class="app-footer">
-    <p>Reference Vault PWA • v0.4.0 • Offline-First • Zero Backend</p>
+    <p>Reference Vault PWA • v0.5.0 • Offline-First • Zero Backend</p>
     <p class="footer-note">
       Keep passwords, recovery codes, and sensitive government IDs in a dedicated password manager.
     </p>
@@ -399,6 +399,65 @@
             </ol>
           </div>
         </details>
+      </section>
+
+      <section class="dialog-section dialog-divider" aria-labelledby="notion-import-heading">
+        <h3 id="notion-import-heading" class="dialog-subheading">Import from Notion</h3>
+        <p class="field-hint">
+          In Notion, export as <strong>Markdown &amp; CSV</strong> (Include subpages). Choose the downloaded <code>.zip</code> file (works on Android &amp; macOS) or an unzipped folder. Always previews first before saving anything.
+        </p>
+        <div class="tools-actions">
+          <div class="file-picker">
+            <input
+              id="import-notion-zip-input"
+              type="file"
+              accept=".zip,application/zip"
+              class="sr-only sr-only-input"
+            >
+            <label for="import-notion-zip-input" class="btn btn-primary file-upload-label">
+              Import Notion Export (.zip)
+            </label>
+          </div>
+
+          <div class="file-picker">
+            <input
+              id="import-notion-folder-input"
+              type="file"
+              webkitdirectory
+              multiple
+              class="sr-only sr-only-input"
+            >
+            <label for="import-notion-folder-input" class="btn btn-secondary file-upload-label">
+              Import Notion Folder
+            </label>
+          </div>
+        </div>
+
+        <div id="notion-preview-panel" class="notion-preview-box" hidden>
+          <p id="notion-preview-summary" class="notion-preview-summary"></p>
+          <ul id="notion-preview-list" class="notion-preview-list"></ul>
+
+          <div id="notion-privacy-alert" class="privacy-alert" role="alert" hidden>
+            <p class="privacy-alert-title">Privacy check flagged notes in this Notion export</p>
+            <p class="privacy-alert-desc">
+              Flagged notes are skipped by default so passwords and government IDs stay out of cloud sync:
+            </p>
+            <ul id="notion-privacy-list" class="privacy-findings-list"></ul>
+            <label class="checkbox-label" for="notion-allow-sensitive-checkbox">
+              <input type="checkbox" id="notion-allow-sensitive-checkbox">
+              <span>Include flagged sensitive notes in this import</span>
+            </label>
+          </div>
+
+          <div class="form-actions">
+            <button type="button" id="apply-notion-import-btn" class="btn btn-primary">
+              Apply Notion Import
+            </button>
+            <button type="button" id="cancel-notion-import-btn" class="btn btn-secondary">
+              Cancel Preview
+            </button>
+          </div>
+        </div>
       </section>
 
       <section class="dialog-section dialog-divider" aria-labelledby="local-tools-heading">

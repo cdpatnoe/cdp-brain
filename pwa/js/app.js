@@ -29,6 +29,12 @@ import {
   disconnectGoogleDrive,
   syncWithGoogleDrive,
 } from "./drive.js";
+import {
+  applyNotionImportPlan,
+  planNotionImport,
+  readFolderEntries,
+  readZipEntries,
+} from "./notionImport.js";
 
 const DEFAULT_FOLDERS = ["/", "Home", "Personal IDs", "Taxes", "Travel"];
 const IMAGE_FORMATS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]);
@@ -43,6 +49,7 @@ const state = {
   currentDoc: null,
   isEditing: false,
   isSyncing: false,
+  pendingNotionPlan: null,
   lastDialogTrigger: null,
   searchTimer: null,
   activeObjectUrls: [],
@@ -133,6 +140,17 @@ const els = {
   exportBackupBtn: document.getElementById("export-backup-btn"),
   importBackupInput: document.getElementById("import-backup-input"),
   downloadIndexBtn: document.getElementById("download-index-btn"),
+  // Notion import
+  importNotionZipInput: document.getElementById("import-notion-zip-input"),
+  importNotionFolderInput: document.getElementById("import-notion-folder-input"),
+  notionPreviewPanel: document.getElementById("notion-preview-panel"),
+  notionPreviewSummary: document.getElementById("notion-preview-summary"),
+  notionPreviewList: document.getElementById("notion-preview-list"),
+  notionPrivacyAlert: document.getElementById("notion-privacy-alert"),
+  notionPrivacyList: document.getElementById("notion-privacy-list"),
+  notionAllowSensitiveCheckbox: document.getElementById("notion-allow-sensitive-checkbox"),
+  applyNotionImportBtn: document.getElementById("apply-notion-import-btn"),
+  cancelNotionImportBtn: document.getElementById("cancel-notion-import-btn"),
 };
 
 // ---- Helpers ----
@@ -1246,6 +1264,126 @@ function handleDownloadIndex() {
   announce("Downloaded _index.md");
 }
 
+function resetNotionPreview() {
+  state.pendingNotionPlan = null;
+  if (els.notionPreviewPanel) els.notionPreviewPanel.hidden = true;
+  if (els.notionPreviewSummary) els.notionPreviewSummary.textContent = "";
+  if (els.notionPreviewList) els.notionPreviewList.textContent = "";
+  if (els.notionPrivacyAlert) els.notionPrivacyAlert.hidden = true;
+  if (els.notionPrivacyList) els.notionPrivacyList.textContent = "";
+  if (els.notionAllowSensitiveCheckbox) els.notionAllowSensitiveCheckbox.checked = false;
+}
+
+function renderNotionPreview(plan) {
+  state.pendingNotionPlan = plan;
+  const noteCount = plan.notes.length;
+  const attCount = plan.attachments.length;
+  const sensCount = plan.sensitiveNotes.length;
+
+  els.notionPreviewSummary.textContent =
+    `Dry-run preview: ${noteCount} plain-text ${noteCount === 1 ? "note" : "notes"}, ` +
+    `${attCount} ${attCount === 1 ? "attachment" : "attachments"} (PDF/images)` +
+    (sensCount > 0 ? `, ${sensCount} flagged by privacy check` : "") +
+    ".";
+
+  els.notionPreviewList.textContent = "";
+  const sampleItems = [
+    ...plan.notes.map((n) => n.destRelPath),
+    ...plan.attachments.map((a) => a.destRelPath),
+  ];
+  const shown = sampleItems.slice(0, 8);
+  for (const rel of shown) {
+    const li = document.createElement("li");
+    li.textContent = rel;
+    els.notionPreviewList.appendChild(li);
+  }
+  if (sampleItems.length > shown.length) {
+    const li = document.createElement("li");
+    li.textContent = `…and ${sampleItems.length - shown.length} more files`;
+    els.notionPreviewList.appendChild(li);
+  }
+
+  els.notionPrivacyList.textContent = "";
+  els.notionAllowSensitiveCheckbox.checked = false;
+  if (sensCount > 0) {
+    for (const item of plan.sensitiveNotes) {
+      const li = document.createElement("li");
+      const first = item.sensitiveFindings[0];
+      const detail = first
+        ? `${first.label}: ${first.redactedExcerpt}`
+        : `${item.sensitiveFindings.length} flagged pattern(s)`;
+      li.textContent = `${item.destRelPath} — ${detail}`;
+      els.notionPrivacyList.appendChild(li);
+    }
+    els.notionPrivacyAlert.hidden = false;
+  } else {
+    els.notionPrivacyAlert.hidden = true;
+  }
+
+  els.notionPreviewPanel.hidden = false;
+  els.applyNotionImportBtn.disabled = noteCount + attCount === 0;
+  els.applyNotionImportBtn.focus();
+  announce(els.notionPreviewSummary.textContent);
+}
+
+async function handleNotionSource(entries) {
+  clearInlineError(els.settingsError);
+  clearInlineInfo(els.settingsFeedback);
+  resetNotionPreview();
+
+  if (!entries || entries.length === 0) {
+    showInlineError(
+      els.settingsError,
+      "No supported notes (.md, .txt) or attachments (.pdf, images) were found in that Notion export."
+    );
+    return;
+  }
+
+  const existingPaths = new Set(state.docs.map((d) => d.relPath));
+  const plan = planNotionImport(entries, existingPaths);
+  if (plan.notes.length === 0 && plan.attachments.length === 0) {
+    showInlineError(
+      els.settingsError,
+      "No supported notes or PDF/image attachments were found in that Notion export."
+    );
+    return;
+  }
+  renderNotionPreview(plan);
+}
+
+async function handleApplyNotionImport() {
+  const plan = state.pendingNotionPlan;
+  if (!plan) return;
+  clearInlineError(els.settingsError);
+  els.applyNotionImportBtn.disabled = true;
+  announce("Importing Notion export into local vault…");
+
+  try {
+    const allowSensitive = Boolean(els.notionAllowSensitiveCheckbox.checked);
+    const res = await applyNotionImportPlan(plan, {
+      allowSensitive,
+      putDocument,
+      putBlob,
+      extractPdfText: extractPdfTextFromBuffer,
+    });
+    resetNotionPreview();
+    await reloadVault({ announceResults: false, autoSelectFirst: true });
+
+    const msg =
+      `Notion import complete: ${res.importedNotes} plain-text ${res.importedNotes === 1 ? "note" : "notes"}, ` +
+      `${res.importedAttachments} ${res.importedAttachments === 1 ? "attachment" : "attachments"}` +
+      (res.skippedSensitive > 0 ? `, ${res.skippedSensitive} sensitive skipped` : "") +
+      ".";
+    showInlineInfo(els.settingsFeedback, msg);
+    announce(msg);
+  } catch (err) {
+    showInlineError(els.settingsError, err.message || "Notion import failed.");
+    announce(`Notion import failed: ${err.message}`);
+  } finally {
+    els.applyNotionImportBtn.disabled = false;
+  }
+}
+
 // ---- Service Worker Registration ----
 
 function registerServiceWorker() {
@@ -1379,6 +1517,44 @@ function bindEvents() {
   els.disconnectDriveBtn.addEventListener("click", handleDisconnectDrive);
   els.exportBackupBtn.addEventListener("click", handleExportBackup);
   els.downloadIndexBtn.addEventListener("click", handleDownloadIndex);
+
+  els.importNotionZipInput.addEventListener("change", async () => {
+    const file = els.importNotionZipInput.files?.[0];
+    if (!file) return;
+    try {
+      announce("Reading Notion ZIP export…");
+      const entries = await readZipEntries(await file.arrayBuffer());
+      await handleNotionSource(entries);
+    } catch (err) {
+      resetNotionPreview();
+      showInlineError(els.settingsError, err.message || "Could not read Notion ZIP archive.");
+      announce(`Notion import preview failed: ${err.message}`);
+    } finally {
+      els.importNotionZipInput.value = "";
+    }
+  });
+
+  els.importNotionFolderInput.addEventListener("change", async () => {
+    const files = els.importNotionFolderInput.files;
+    if (!files || files.length === 0) return;
+    try {
+      announce("Scanning Notion export folder…");
+      const entries = await readFolderEntries(files);
+      await handleNotionSource(entries);
+    } catch (err) {
+      resetNotionPreview();
+      showInlineError(els.settingsError, err.message || "Could not read Notion folder.");
+      announce(`Notion import preview failed: ${err.message}`);
+    } finally {
+      els.importNotionFolderInput.value = "";
+    }
+  });
+
+  els.applyNotionImportBtn.addEventListener("click", handleApplyNotionImport);
+  els.cancelNotionImportBtn.addEventListener("click", () => {
+    resetNotionPreview();
+    announce("Cancelled Notion import preview");
+  });
 
   els.settingsImportFilesInput.addEventListener("change", async () => {
     const files = els.settingsImportFilesInput.files;

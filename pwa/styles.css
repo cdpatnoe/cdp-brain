@@ -1140,6 +1140,33 @@ textarea {
   }
 }
 
+.notion-preview-box {
+  margin-top: 0.75rem;
+  padding: 0.875rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  min-width: 0;
+}
+
+.notion-preview-summary {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.notion-preview-list {
+  margin: 0;
+  padding-left: 1.25rem;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
 /* Windows High Contrast / Forced Colors Mode support */
 @media (forced-colors: active) {
   .btn,
@@ -1152,6 +1179,7 @@ textarea {
   .modal-dialog,
   .meta-badge,
   .privacy-alert,
+  .notion-preview-box,
   .inline-error,
   .inline-info,
   .setup-details,
