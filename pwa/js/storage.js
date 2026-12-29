@@ -1197,6 +1197,78 @@ export async function importVaultBackup(jsonString) {
 }
 
 /**
+ * Clean Notion/UUID tokens out of any already-stored item titles, folder
+ * paths, and custom folders in place. Updated items receive a strictly newer
+ * `updatedAt` timestamp and `dirty: true` so the next Google Drive sync
+ * propagates clean titles across devices without re-importing.
+ *
+ * @returns {Promise<{ cleanedItems: number, cleanedFolders: number }>}
+ */
+export async function cleanStoredItemTitles() {
+  const db = await openVaultDB();
+  let rawRows = [];
+  if (!db) {
+    rawRows = Array.from(memoryItems.values()).map(cloneItem);
+  } else {
+    const tx = db.transaction(STORE_ITEMS, 'readonly');
+    const rows = await requestToPromise(tx.objectStore(STORE_ITEMS).getAll());
+    rawRows = Array.isArray(rows) ? rows : [];
+  }
+
+  let cleanedItems = 0;
+  const baseNowMs = Date.now();
+
+  for (const raw of rawRows) {
+    if (!raw || typeof raw !== 'object') continue;
+    const normalized = createItem(raw);
+    const prevTitle = typeof raw.title === 'string' ? raw.title : '';
+    const prevFolder = typeof raw.folder === 'string' ? raw.folder : '/';
+
+    if (normalized.title !== prevTitle || normalized.folder !== prevFolder) {
+      const prevTs = Date.parse(raw.updatedAt || '');
+      const nextTs = Number.isFinite(prevTs) ? Math.max(baseNowMs, prevTs + 1000) : baseNowMs;
+      await putItem({
+        ...normalized,
+        updatedAt: new Date(nextTs).toISOString(),
+        dirty: true,
+      });
+      cleanedItems += 1;
+    }
+  }
+
+  let cleanedFolders = 0;
+  let rawSettingsJson = null;
+  if (hasLocalStorage()) {
+    try {
+      rawSettingsJson = globalThis.localStorage.getItem(SETTINGS_KEY);
+    } catch {
+      rawSettingsJson = null;
+    }
+  } else {
+    rawSettingsJson = memorySettingsJson;
+  }
+
+  if (rawSettingsJson) {
+    try {
+      const parsed = JSON.parse(rawSettingsJson);
+      if (Array.isArray(parsed?.customFolders)) {
+        const sanitizedFolders = sanitizeCustomFolders(parsed.customFolders);
+        if (JSON.stringify(parsed.customFolders) !== JSON.stringify(sanitizedFolders)) {
+          cleanedFolders = parsed.customFolders.filter(
+            (folder, idx) => sanitizedFolders[idx] !== folder
+          ).length || 1;
+          saveSettings({ customFolders: sanitizedFolders });
+        }
+      }
+    } catch {
+      // Ignore malformed settings JSON.
+    }
+  }
+
+  return { cleanedItems, cleanedFolders };
+}
+
+/**
  * Reset in-memory storage (used in unit tests).
  */
 export function _resetInMemoryStorageForTests() {
@@ -1206,3 +1278,27 @@ export function _resetInMemoryStorageForTests() {
   memorySettingsJson = null;
   cachedDbPromise = null;
 }
+
+/**
+ * Insert a raw un-normalized item directly into in-memory storage (used only
+ * by unit tests to simulate pre-migration records).
+ *
+ * @param {object} rawItem
+ */
+export function _seedRawItemForTests(rawItem) {
+  if (!rawItem || typeof rawItem !== 'object' || !rawItem.id) {
+    throw new Error('Raw test item must have an id.');
+  }
+  memoryItems.set(String(rawItem.id), cloneItem(rawItem));
+}
+
+/**
+ * Write raw un-normalized settings JSON into in-memory storage (used only by
+ * unit tests to simulate pre-migration settings).
+ *
+ * @param {object} rawSettings
+ */
+export function _seedRawSettingsForTests(rawSettings) {
+  memorySettingsJson = JSON.stringify(rawSettings || {});
+}
+

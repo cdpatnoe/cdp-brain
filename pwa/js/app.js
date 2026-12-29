@@ -2,11 +2,13 @@
 
 import {
   DEFAULT_FOLDERS,
+  cleanTitle,
   createItem,
   extractInlineTags,
   extractSummary,
   normalizeTags,
   renderIndexMarkdown,
+  stripUuidTokens,
 } from "./model.js";
 import { scanSensitive } from "./privacy.js";
 import { searchItems } from "./search.js";
@@ -26,6 +28,7 @@ import {
   removeChecklistItem,
   addNoteAttachment,
   removeNoteAttachment,
+  cleanStoredItemTitles,
   seedStarterVaultIfEmpty,
   loadSettings,
   saveSettings,
@@ -316,10 +319,12 @@ function getFileExtension(name) {
   return idx >= 0 ? raw.slice(idx).toLowerCase() : "";
 }
 
-function titleFromFilename(name) {
+function titleFromFilename(name, fallbackText = "") {
   const base = String(name || "").split("/").pop() || "";
-  const stripped = base.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
-  return stripped || "Untitled";
+  const withoutExt = base.replace(/\.[^.]+$/, "");
+  const withoutUuid = stripUuidTokens(withoutExt);
+  const spaced = withoutUuid.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  return cleanTitle(spaced, fallbackText);
 }
 
 function isNoteItem(item) {
@@ -1963,7 +1968,7 @@ async function importLocalFiles(fileList, targetFolder = "/", extraTags = "") {
 
     if (TEXT_FORMATS.has(ext) || file.type.startsWith("text/")) {
       const rawText = await file.text();
-      const title = titleFromFilename(file.name);
+      const title = titleFromFilename(file.name, rawText);
       const tags = mergeTags(extraTags, rawText);
       const item = createItem({
         kind: "note",
@@ -1984,7 +1989,7 @@ async function importLocalFiles(fileList, targetFolder = "/", extraTags = "") {
     } else if (ext === ".pdf" || file.type === "application/pdf") {
       const buffer = await file.arrayBuffer();
       const extractedText = await extractPdfTextFromBuffer(buffer).catch(() => "");
-      const title = titleFromFilename(file.name);
+      const title = titleFromFilename(file.name, extractedText);
       const tags = normalizeTags(extraTags);
       const item = createItem({
         kind: "pdf",
@@ -3065,7 +3070,12 @@ async function init() {
 
   try {
     await seedStarterVaultIfEmpty();
+    const cleaned = await cleanStoredItemTitles();
     await reloadVault({ announceResults: true, autoSelectFirst: !isMobileViewport() });
+    if (cleaned.cleanedItems > 0) {
+      const noun = cleaned.cleanedItems === 1 ? "title" : "titles";
+      announce(`Trimmed UUIDs from ${cleaned.cleanedItems} ${noun}. Sync to update Google Drive.`);
+    }
     await handleIncomingShare();
   } catch (err) {
     announce(`Could not load offline vault: ${err.message}`);

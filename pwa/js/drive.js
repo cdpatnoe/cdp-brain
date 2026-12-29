@@ -481,6 +481,16 @@ function scanItemSensitive(item) {
 function snapshotsDiffer(remoteSnapshot, outboundItems, outboundTombstones, outboundFolders) {
   if (!remoteSnapshot) return true;
 
+  if (Array.isArray(remoteSnapshot.items)) {
+    for (const raw of remoteSnapshot.items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const norm = createItem(raw);
+      if (raw.title !== norm.title || raw.folder !== norm.folder) {
+        return true;
+      }
+    }
+  }
+
   const remoteItems = Array.isArray(remoteSnapshot.items)
     ? remoteSnapshot.items.map((raw) => toPortableRemoteItem(createItem(raw)))
     : [];

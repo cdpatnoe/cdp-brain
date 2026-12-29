@@ -11,16 +11,18 @@
  */
 
 import {
+  cleanTitle,
   createItem,
   extractInlineTags,
   extractSummary,
   normalizeTags,
   stripControlChars,
+  stripUuidFromFileName,
+  stripUuidTokens,
 } from './model.js';
 import { extractPdfTextFromBuffer } from './pdfText.js';
 import { scanSensitive } from './privacy.js';
 
-const NOTION_UUID_RE = /\s+[0-9a-fA-F]{32}$/;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic']);
 const PDF_EXTS = new Set(['.pdf']);
 const ATTACHMENT_EXTS = new Set([...IMAGE_EXTS, ...PDF_EXTS]);
@@ -43,22 +45,14 @@ const MAX_NESTED_ZIP_DEPTH = 2;
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
 /**
- * Strip Notion's trailing 32-hex-character UUID suffix from a filename or folder name.
+ * Strip Notion's 32-hex UUIDs (including `_all` suffixes) and hyphenated UUIDs
+ * from a filename or folder name while preserving file extensions.
  *
  * @param {string} name
  * @returns {string}
  */
 export function stripNotionUuid(name) {
-  const raw = String(name ?? '').trim();
-  if (!raw) return '';
-  const dotIdx = raw.lastIndexOf('.');
-  if (dotIdx > 0) {
-    const stem = raw.slice(0, dotIdx);
-    const ext = raw.slice(dotIdx);
-    const cleanedStem = stem.replace(NOTION_UUID_RE, '').trim() || stem;
-    return `${cleanedStem}${ext}`;
-  }
-  return raw.replace(NOTION_UUID_RE, '').trim() || raw;
+  return stripUuidFromFileName(name);
 }
 
 function sanitizeSegment(raw) {
@@ -577,13 +571,17 @@ export function planNotionImport(entries, existingPaths = []) {
     const rawDir = slashIdx === -1 ? '' : entry.path.slice(0, slashIdx);
     const rawFile = slashIdx === -1 ? entry.path : entry.path.slice(slashIdx + 1);
 
-    const folder = cleanFolderPath(rawDir);
-    const cleanFile = sanitizeFilenameWithExt(rawFile, '.txt');
-    const destRelPath = allocateUniquePath(folder, cleanFile, usedPaths);
-    const title = getTitleFromPath(destRelPath);
-
     const rawText = textDecoder.decode(entry.bytes);
     const plainText = notionMarkdownToPlainText(rawText, attachmentNameMap);
+
+    const folder = cleanFolderPath(rawDir);
+    const rawDotIdx = rawFile.lastIndexOf('.');
+    const rawStem = rawDotIdx > 0 ? rawFile.slice(0, rawDotIdx) : rawFile;
+    const isUuidOnlyName = !stripUuidTokens(rawStem);
+    const effectiveName = isUuidOnlyName ? `${cleanTitle('', plainText)}.txt` : rawFile;
+    const cleanFile = sanitizeFilenameWithExt(effectiveName, '.txt');
+    const destRelPath = allocateUniquePath(folder, cleanFile, usedPaths);
+    const title = cleanTitle(getTitleFromPath(destRelPath), plainText);
 
     // Combine inline `#tags` and Notion CSV tags into first-class normalized tags.
     const inlineTags = extractInlineTags(plainText);

@@ -10,19 +10,26 @@ import { deflateSync } from 'node:zlib';
 import {
   DEFAULT_FOLDERS,
   VAULT_SCHEMA_VERSION,
+  cleanTitle,
   createItem,
   extractInlineTags,
   extractSummary,
   generateId,
   mergeVaultSnapshots,
+  normalizeFolder,
   normalizeTags,
   renderIndexMarkdown,
   stripControlChars,
+  stripUuidFromFileName,
+  stripUuidTokens,
 } from '../pwa/js/model.js';
 import {
   _resetInMemoryStorageForTests,
+  _seedRawItemForTests,
+  _seedRawSettingsForTests,
   addChecklistItem,
   addNoteAttachment,
+  cleanStoredItemTitles,
   deleteBlob,
   deleteItem,
   deleteTombstone,
@@ -1860,3 +1867,243 @@ describe('drive.js', () => {
     );
   });
 });
+
+// ============================================================================
+// 9. UUID title trimming & startup cleanup (v0.10.1)
+// ============================================================================
+
+describe('UUID title trimming & startup cleanup', () => {
+  it('strips 32-hex Notion IDs, _all suffixes, and hyphenated UUIDs while preserving ordinary titles', () => {
+    assert.equal(
+      stripUuidTokens('Boiler Manual 2997733075bc8088bb46c75511b3ed58'),
+      'Boiler Manual'
+    );
+    assert.equal(
+      stripUuidTokens('Boiler_Manual_2997733075bc8088bb46c75511b3ed58'),
+      'Boiler_Manual'
+    );
+    assert.equal(
+      stripUuidTokens('Boiler-Manual-2997733075bc8088bb46c75511b3ed58'),
+      'Boiler-Manual'
+    );
+    assert.equal(
+      stripUuidTokens('Recipes 2997733075bc8088bb46c75511b3ed58_all'),
+      'Recipes'
+    );
+    assert.equal(
+      stripUuidTokens('Recipes 2997733075bc8088bb46c75511b3ed58 all'),
+      'Recipes'
+    );
+    assert.equal(
+      stripUuidTokens('Notes 29977330-75bc-8088-bb46-c75511b3ed58'),
+      'Notes'
+    );
+    assert.equal(
+      stripUuidTokens('Notes (2997733075bc8088bb46c75511b3ed58)'),
+      'Notes'
+    );
+    assert.equal(
+      stripUuidTokens('Notes [29977330-75bc-8088-bb46-c75511b3ed58]'),
+      'Notes'
+    );
+    assert.equal(
+      stripUuidTokens('2997733075bc8088bb46c75511b3ed58 - Boiler Manual'),
+      'Boiler Manual'
+    );
+    assert.equal(
+      stripUuidTokens('Boiler Manual 2997733075bc8088bb46c75511b3ed58 (1)'),
+      'Boiler Manual (1)'
+    );
+    assert.equal(stripUuidTokens('2997733075bc8088bb46c75511b3ed58'), '');
+
+    // Preserves non-UUID numbers, dates, serials, short hex hashes, and punctuation
+    assert.equal(stripUuidTokens('Warranty WB992814'), 'Warranty WB992814');
+    assert.equal(stripUuidTokens('Tax Return 2026-12-29'), 'Tax Return 2026-12-29');
+    assert.equal(stripUuidTokens('Commit deadbeef12345678'), 'Commit deadbeef12345678');
+    assert.equal(stripUuidTokens('--- Draft ---'), '--- Draft ---');
+
+    // cleanTitle falls back to body summary or 'Untitled' when title is purely a UUID
+    assert.equal(
+      cleanTitle('2997733075bc8088bb46c75511b3ed58', '#home\nCall plumber Monday'),
+      'Call plumber Monday'
+    );
+    assert.equal(cleanTitle('2997733075bc8088bb46c75511b3ed58', ''), 'Untitled');
+
+    // stripUuidFromFileName keeps extensions intact
+    assert.equal(
+      stripUuidFromFileName('Boiler_Manual_2997733075bc8088bb46c75511b3ed58.md'),
+      'Boiler_Manual.md'
+    );
+    assert.equal(
+      stripUuidFromFileName('2997733075bc8088bb46c75511b3ed58.pdf'),
+      'Untitled.pdf'
+    );
+
+    // normalizeFolder & createItem trim UUIDs automatically
+    assert.equal(
+      normalizeFolder('Home 2997733075bc8088bb46c75511b3ed58/Kitchen a1b2c3d4e5f60718293a4b5c6d7e8f90'),
+      'Home/Kitchen'
+    );
+    assert.equal(normalizeFolder('2997733075bc8088bb46c75511b3ed58'), '/');
+
+    const item = createItem({
+      title: 'Meeting Notes 2997733075bc8088bb46c75511b3ed58',
+      folder: 'Work 29977330-75bc-8088-bb46-c75511b3ed58',
+      body: 'Discuss Q1 roadmap.',
+    });
+    assert.equal(item.title, 'Meeting Notes');
+    assert.equal(item.folder, 'Work');
+
+    const untitled = createItem({
+      title: '2997733075bc8088bb46c75511b3ed58',
+      body: 'Dentist appointment at 10am',
+    });
+    assert.equal(untitled.title, 'Dentist appointment at 10am');
+  });
+
+  it('handles underscore, _all, hyphenated, and UUID-only filenames during Notion import', () => {
+    const plan = planNotionImport([
+      {
+        path: 'Recipes_2997733075bc8088bb46c75511b3ed58_all.md',
+        bytes: encoder.encode('# Recipes\nPasta sauce'),
+      },
+      {
+        path: 'Travel 29977330-75bc-8088-bb46-c75511b3ed58/2997733075bc8088bb46c75511b3ed58.md',
+        bytes: encoder.encode('# Lisbon Hotel\nCheck-in 15:00'),
+      },
+      {
+        path: 'Receipts_a1b2c3d4e5f60718293a4b5c6d7e8f90/Invoice_2997733075bc8088bb46c75511b3ed58.pdf',
+        bytes: buildMinimalPdf('Paid in full'),
+      },
+    ]);
+
+    const titles = plan.notes.map((n) => n.title).sort();
+    assert.deepEqual(titles, ['Lisbon Hotel', 'Recipes']);
+    const lisbon = plan.notes.find((n) => n.title === 'Lisbon Hotel');
+    assert.equal(lisbon.folder, 'Travel');
+
+    assert.equal(plan.attachments.length, 1);
+    assert.equal(plan.attachments[0].title, 'Invoice');
+    assert.equal(plan.attachments[0].folder, 'Receipts');
+  });
+
+  it('cleanStoredItemTitles cleans existing stored items, bumps updatedAt, marks dirty, and cleans customFolders', async () => {
+    const oldIso = '2026-06-01T12:00:00.000Z';
+    _seedRawItemForTests({
+      id: 'legacy-uuid-note',
+      kind: 'note',
+      title: 'Grocery List 2997733075bc8088bb46c75511b3ed58',
+      folder: 'Home 2997733075bc8088bb46c75511b3ed58',
+      tags: ['home'],
+      favourite: false,
+      body: 'Milk and bread',
+      summary: 'Milk and bread',
+      checklist: [],
+      attachment: null,
+      attachments: [],
+      createdAt: oldIso,
+      updatedAt: oldIso,
+      dirty: false,
+      source: 'drive',
+    });
+    _seedRawItemForTests({
+      id: 'already-clean-note',
+      kind: 'note',
+      title: 'Warranty WB992814',
+      folder: 'Home',
+      tags: [],
+      favourite: false,
+      body: 'Valid for 5 years',
+      summary: 'Valid for 5 years',
+      checklist: [],
+      attachment: null,
+      attachments: [],
+      createdAt: oldIso,
+      updatedAt: oldIso,
+      dirty: false,
+      source: 'drive',
+    });
+    _seedRawSettingsForTests({
+      customFolders: ['Recipes 2997733075bc8088bb46c75511b3ed58', 'Home'],
+    });
+
+    const firstPass = await cleanStoredItemTitles();
+    assert.equal(firstPass.cleanedItems, 1);
+    assert.equal(firstPass.cleanedFolders, 1);
+
+    const cleanedNote = await getItem('legacy-uuid-note');
+    assert.equal(cleanedNote.title, 'Grocery List');
+    assert.equal(cleanedNote.folder, 'Home');
+    assert.equal(cleanedNote.dirty, true);
+    assert.ok(Date.parse(cleanedNote.updatedAt) > Date.parse(oldIso));
+
+    const untouchedNote = await getItem('already-clean-note');
+    assert.equal(untouchedNote.title, 'Warranty WB992814');
+    assert.equal(untouchedNote.updatedAt, oldIso);
+    assert.equal(untouchedNote.dirty, false);
+
+    assert.deepEqual(loadSettings().customFolders, ['Recipes', 'Home']);
+
+    // Idempotent on second run
+    const secondPass = await cleanStoredItemTitles();
+    assert.equal(secondPass.cleanedItems, 0);
+    assert.equal(secondPass.cleanedFolders, 0);
+  });
+
+  it('rewrites remote Drive cdp-brain.json when remote items still contain UUID suffixes', async () => {
+    const drive = createMockDriveServer();
+    const rootFolder = drive.seedFile({
+      id: 'root-uuid-clean',
+      name: 'cdp-brain',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    drive.seedFile({
+      id: 'att-uuid-clean',
+      name: 'attachments',
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: [rootFolder.id],
+    });
+    const remoteJson = drive.seedFile({
+      id: 'json-uuid-clean',
+      name: 'cdp-brain.json',
+      mimeType: 'application/json',
+      parents: [rootFolder.id],
+      content: JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: '2026-06-01T10:00:00.000Z',
+        folders: ['Home'],
+        items: [
+          {
+            id: 'remote-uuid-1',
+            kind: 'note',
+            title: 'Car Service 2997733075bc8088bb46c75511b3ed58',
+            folder: 'Home',
+            tags: ['car'],
+            favourite: false,
+            body: 'Oil change at 40k miles',
+            summary: 'Oil change at 40k miles',
+            checklist: [],
+            attachment: null,
+            attachments: [],
+            createdAt: '2026-06-01T10:00:00.000Z',
+            updatedAt: '2026-06-01T10:00:00.000Z',
+          },
+        ],
+        tombstones: {},
+      }),
+    });
+
+    await syncWithGoogleDrive({
+      folderName: 'cdp-brain',
+      fetchImpl: drive.fetchImpl,
+      tokenOverride: 'test-token',
+    });
+
+    const localItem = await getItem('remote-uuid-1');
+    assert.equal(localItem.title, 'Car Service');
+
+    const updatedRemote = JSON.parse(drive.files.get(remoteJson.id).content);
+    assert.equal(updatedRemote.items[0].title, 'Car Service');
+  });
+});
+

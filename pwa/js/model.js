@@ -20,6 +20,10 @@ const WHITESPACE_RE = /\s+/g;
 const INLINE_TAG_RE = /(?:^|[\s(\[])#([A-Za-z][A-Za-z0-9_-]{0,39})/g;
 const TAG_ONLY_LINE_RE =
   /^(?:#[A-Za-z][A-Za-z0-9_-]{0,39})(?:[\s,;]+#[A-Za-z][A-Za-z0-9_-]{0,39})*$/;
+const UUID_WRAPPED_RE =
+  /\(\s*(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})(?:_all)?\s*\)|\[\s*(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})(?:_all)?\s*\]/g;
+const UUID_BARE_RE =
+  /(?<![0-9A-Za-z])(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})(?:_all(?![0-9A-Za-z])|\s+all$)?(?![0-9A-Za-z])/g;
 
 const VALID_KINDS = new Set(['note', 'pdf', 'image']);
 const VALID_SOURCES = new Set(['local', 'drive', 'starter']);
@@ -64,8 +68,67 @@ export function stripControlChars(text) {
 }
 
 /**
+ * Strip Notion 32-hex IDs (e.g. `2997733075bc8088bb46c75511b3ed58`, with
+ * optional `_all` suffix) and standard hyphenated UUIDs (`8-4-4-4-12`) from a
+ * title, filename stem, or folder segment while preserving normal words, dates,
+ * and serial numbers.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function stripUuidTokens(raw) {
+  const input = stripControlChars(String(raw ?? '')).trim();
+  if (!input) return '';
+
+  let matched = false;
+  let cleaned = input.replace(UUID_WRAPPED_RE, () => {
+    matched = true;
+    return ' ';
+  });
+  cleaned = cleaned.replace(UUID_BARE_RE, () => {
+    matched = true;
+    return ' ';
+  });
+
+  if (!matched) {
+    return input;
+  }
+
+  return cleaned
+    .replace(/_\s+_/g, '_')
+    .replace(/[ \t]*[-–—][ \t]+[-–—][ \t]*/g, ' - ')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([,;:.)\]])/g, '$1')
+    .replace(/^[\s_\-–—,:;]+/, '')
+    .replace(/[\s_\-–—,:;]+$/, '')
+    .trim();
+}
+
+/**
+ * Trim Notion/UUID tokens from a filename while preserving its file extension.
+ * If the filename stem consists solely of a UUID, returns `Untitled<ext>` when
+ * an extension is present, or `''` otherwise.
+ *
+ * @param {string} fileName
+ * @returns {string}
+ */
+export function stripUuidFromFileName(fileName) {
+  const raw = stripControlChars(String(fileName ?? '')).trim();
+  if (!raw) return '';
+  const dotIdx = raw.lastIndexOf('.');
+  if (dotIdx > 0) {
+    const stem = raw.slice(0, dotIdx);
+    const ext = raw.slice(dotIdx);
+    const cleanedStem = stripUuidTokens(stem);
+    return cleanedStem ? `${cleanedStem}${ext}` : `Untitled${ext}`;
+  }
+  return stripUuidTokens(raw);
+}
+
+/**
  * Normalize a folder path into either `'/'` (vault root) or clean slash-joined
- * segments without leading/trailing slashes or forbidden dot segments.
+ * segments without leading/trailing slashes, forbidden dot segments, or
+ * Notion/UUID suffixes.
  *
  * @param {string} rawFolder
  * @returns {string}
@@ -79,7 +142,7 @@ export function normalizeFolder(rawFolder) {
   }
   const segments = cleaned
     .split('/')
-    .map((seg) => seg.trim())
+    .map((seg) => stripUuidTokens(seg))
     .filter((seg) => seg && seg !== '.' && seg !== '..' && !seg.startsWith('.'));
   return segments.length > 0 ? segments.join('/') : '/';
 }
@@ -187,6 +250,29 @@ export function extractSummary(text, maxLen = 120) {
   }
 
   return firstNonEmpty ? truncateClean(firstNonEmpty, maxLen) : '';
+}
+
+/**
+ * Trim Notion/UUID tokens from a human-readable item title.
+ * If stripping leaves an empty string (for example, an untitled Notion page
+ * named solely with a 32-hex ID), falls back to the first meaningful line of
+ * `fallbackText` or `'Untitled'`.
+ *
+ * @param {string} rawTitle
+ * @param {string} [fallbackText='']
+ * @returns {string}
+ */
+export function cleanTitle(rawTitle, fallbackText = '') {
+  const cleaned = stripUuidTokens(rawTitle);
+  if (cleaned) return cleaned;
+
+  const fallbackSummary = extractSummary(fallbackText, 60);
+  if (fallbackSummary) {
+    const cleanedFallback = stripUuidTokens(fallbackSummary);
+    if (cleanedFallback) return cleanedFallback;
+  }
+
+  return 'Untitled';
 }
 
 function parseIsoTimestamp(raw, fallbackIso) {
@@ -335,7 +421,8 @@ export function createItem(partial = {}) {
     .replace(/\r/g, '\n');
 
   const rawTitle = stripControlChars(String(input.title ?? '')).trim();
-  const title = rawTitle || stemFromFileName(attachment?.fileName) || 'Untitled';
+  const candidateTitle = rawTitle || stemFromFileName(attachment?.fileName);
+  const title = cleanTitle(candidateTitle, body || attachment?.extractedText || '');
   const folder = normalizeFolder(input.folder);
   const tags = normalizeTags(input.tags);
   const favourite = Boolean(input.favourite);
