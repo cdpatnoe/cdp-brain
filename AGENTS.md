@@ -1,0 +1,53 @@
+# Reference Vault (`refvault`) — Versioning, Accessibility & Release Conventions
+
+Follow Semantic Versioning (`MAJOR.MINOR.PATCH`) for `pyproject.toml` (and keep `src/refvault/__init__.py` `__version__` in sync):
+
+- **Minor (2nd dot, e.g. `0.1.0` → `0.2.0`):** New CLI commands, importers, search/capture capabilities, Web UI views/controls, or vault metadata features. Reset patch to `0`.
+- **Patch (3rd dot, e.g. `0.1.1` → `0.1.2`):** Bug fixes, parser/indexer robustness fixes, security hardening, CSS/contrast/accessibility fixes, or minor polish.
+- **Major (1st dot, e.g. `1.x.x` → `2.0.0`):** Breaking CLI, config, frontmatter/folder convention, or SQLite schema changes.
+
+## Accessibility Validation Policy
+
+### Web UI Validation (`scripts/a11y_audit.py`)
+
+Always validate any UI, HTML, CSS, interaction, or DOM-affecting change with **`axe-core`** and a **screen-reader handoff smoke test** (`PYTHONPATH=src python3 scripts/a11y_audit.py`, using Playwright + `node_modules/axe-core/axe.min.js`) across:
+
+- **Standards & themes:** `axe-core` tags `wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, `wcag22aa`, and `best-practice` in both **light and dark** color schemes (`color_scheme="light"` and `"dark"`).
+- **Viewports & touch targets:**
+  - Mobile (`390×844`, `has_touch=True`, `pointer: coarse`): every visible interactive control ≥ `48×48px` with **zero overlap** between visible interactive controls.
+  - Desktop (`1280×800`).
+- **Key UI states:** Initial load, active search query, Markdown reader view, Markdown editor mode, PDF viewer view, and open **"New Note"** `<dialog>` modal.
+- **Reflow, keyboard & user preferences:**
+  - `320px` reflow (WCAG 1.4.10): zero horizontal overflow across all views.
+  - Keyboard & focus management: first `Tab` focuses a visible skip link (`Skip to main content`); activating **"New Note"** opens `<dialog>` via `showModal()` with focus moved inside, and `Escape` closes it and returns focus to its trigger.
+  - `prefers-reduced-motion: reduce` and `forced-colors: active` (explicit borders/focus outlines preserved without relying on shadows or background fills).
+- **Screen-reader handoff smoke test:**
+  - Playwright `aria_snapshot()` verifying landmarks, headings, and interactive controls.
+  - CDP `Accessibility.getFullAXTree` verifying computed roles, accessible names, and `modal: true` on open `<dialog>` elements.
+  - `MutationObserver` on `[aria-live]` confirming polite status announcements fire on search/filter and document-open actions.
+- **Manual checks:** Fix all automated violations to `0`, and note manual assistive-technology checks still recommended after major UI updates (TalkBack/VoiceOver spoken announcements, virtual-cursor interaction with embedded PDF `<iframe>` previews).
+
+### CLI Screen-Reader Ergonomics
+
+All `vault` CLI output must stay clean and predictable for VoiceOver, NVDA, Orca, and terminal braille displays:
+
+- **Color handling:** Honor the `NO_COLOR` environment variable (and `--no-color` / plain flags); never convey status, warnings, or errors by color alone.
+- **Plain & structured output:** Provide clean plain-text output by default and structured `--json` output where supported.
+- **No ASCII-art tables:** Never draw box-drawing or pipe-grid ASCII tables in CLI output (they read out verbose punctuation in screen readers). Lead with a concise count summary (e.g., `Found 2 matches for "boiler":`), followed by cleanly labeled lines.
+
+## Release Checklist
+
+1. Bump `version` in `pyproject.toml` and `__version__` in `src/refvault/__init__.py` according to Semantic Versioning above.
+2. Run the matching verification suite before committing or releasing:
+   - **UI / HTML / CSS / interaction / DOM-affecting changes:**
+     ```bash
+     PYTHONPATH=src python3 -m unittest discover -s tests -v
+     PYTHONPATH=src python3 -m unittest tests/test_robustness.py -v
+     PYTHONPATH=src python3 scripts/a11y_audit.py
+     ```
+   - **Pure logic / CLI / importer / test / docs / config changes** (no Web UI markup, styles, rendered states, labels, or controls altered):
+     ```bash
+     PYTHONPATH=src python3 -m unittest discover -s tests -v
+     PYTHONPATH=src python3 -m unittest tests/test_robustness.py -v
+     ```
+     (Skip `scripts/a11y_audit.py` unless the change alters rendered Web UI DOM states, labels, or controls.)
