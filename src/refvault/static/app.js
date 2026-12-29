@@ -1,4 +1,4 @@
-/* Reference Vault Local Web UI — Safe DOM, Accessible State, CSRF-protected API client */
+/* Reference Vault Local Web UI — Safe DOM (textContent only), Accessible State, CSRF-protected API client */
 "use strict";
 
 (() => {
@@ -40,7 +40,7 @@
     editBtn: document.getElementById("edit-btn"),
     openFileLink: document.getElementById("open-file-link"),
     docReadView: document.getElementById("doc-read-view"),
-    docMarkdownBody: document.getElementById("doc-markdown-body"),
+    docTextBody: document.getElementById("doc-text-body"),
     docPdfView: document.getElementById("doc-pdf-view"),
     docPdfFrame: document.getElementById("doc-pdf-frame"),
     docImageView: document.getElementById("doc-image-view"),
@@ -58,8 +58,6 @@
     newNoteForm: document.getElementById("new-note-form"),
     newNoteTitleInput: document.getElementById("new-note-title-input"),
     newNoteFolderSelect: document.getElementById("new-note-folder-select"),
-    newNoteTagsInput: document.getElementById("new-note-tags-input"),
-    newNoteSummaryInput: document.getElementById("new-note-summary-input"),
     newNoteBodyInput: document.getElementById("new-note-body-input"),
     newNoteError: document.getElementById("new-note-error"),
     createNoteSubmitBtn: document.getElementById("create-note-submit-btn"),
@@ -359,8 +357,8 @@
     }
 
     // Reset viewer panes
-    els.docMarkdownBody.hidden = true;
-    els.docMarkdownBody.textContent = "";
+    els.docTextBody.hidden = true;
+    els.docTextBody.textContent = "";
     els.docPdfView.hidden = true;
     els.docPdfFrame.src = "about:blank";
     els.docImageView.hidden = true;
@@ -370,10 +368,9 @@
     els.editBtn.hidden = !doc.editable;
     els.openFileLink.hidden = true;
 
-    if (doc.kind === "markdown" || doc.kind === "text") {
-      els.docMarkdownBody.hidden = false;
-      // Server-sanitized HTML rendered exclusively by refvault.webui.render_markdown_safe
-      els.docMarkdownBody.innerHTML = doc.html || "";
+    if (doc.kind === "text") {
+      els.docTextBody.hidden = false;
+      els.docTextBody.textContent = doc.content || "";
     } else if (doc.kind === "pdf" && doc.file_url) {
       els.docPdfView.hidden = false;
       els.docPdfFrame.title = `PDF preview: ${doc.title}`;
@@ -392,22 +389,6 @@
     }
 
     renderDocumentList();
-  }
-
-  function resolveRelativeVaultPath(baseRelPath, linkTarget) {
-    const baseParts = baseRelPath.split("/");
-    baseParts.pop(); // remove filename
-    const targetParts = linkTarget.split("/");
-    const stack = [...baseParts];
-    for (const part of targetParts) {
-      if (!part || part === ".") continue;
-      if (part === "..") {
-        if (stack.length > 0) stack.pop();
-      } else {
-        stack.push(part);
-      }
-    }
-    return stack.join("/");
   }
 
   // ---- Data loading actions ----
@@ -558,8 +539,6 @@
       const result = await apiPost("/api/save", {
         title,
         folder: els.newNoteFolderSelect.value,
-        tags: els.newNoteTagsInput.value,
-        summary: els.newNoteSummaryInput.value,
         body: els.newNoteBodyInput.value,
         create_only: true,
       });
@@ -635,33 +614,34 @@
     });
     els.editForm.addEventListener("submit", saveCurrentNote);
 
-    // Intercept relative vault links inside rendered Markdown
-    els.docMarkdownBody.addEventListener("click", (event) => {
-      const target = event.target instanceof Element
-        ? event.target.closest("a[data-vault-link]")
-        : null;
-      if (!target || !state.currentDoc) return;
-      event.preventDefault();
-      const rawLink = target.getAttribute("data-vault-link") || "";
-      const resolved = resolveRelativeVaultPath(state.currentDoc.rel_path, rawLink);
-      if (resolved) {
-        openDocument(resolved, { announceOpen: true });
-      }
-    });
-
     // Dialog close handlers + explicit focus return
     els.closeNewNoteBtn.addEventListener("click", closeNewNoteDialog);
     els.cancelNewNoteBtn.addEventListener("click", closeNewNoteDialog);
     els.newNoteForm.addEventListener("submit", handleCreateNote);
 
-    // Close modal when clicking backdrop (outside the dialog surface)
-    els.newNoteDialog.addEventListener("click", (event) => {
-      if (event.target === els.newNoteDialog) {
-        closeNewNoteDialog();
-      }
-    });
+    // Light-dismiss fallback for browsers without native <dialog closedby="any">
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outsideDialog = (event, dialog) => {
+        const rect = dialog.getBoundingClientRect();
+        return (
+          event.clientX < rect.left ||
+          event.clientX > rect.right ||
+          event.clientY < rect.top ||
+          event.clientY > rect.bottom
+        );
+      };
+      let pressedOutside = false;
+      els.newNoteDialog.addEventListener("pointerdown", (event) => {
+        pressedOutside = outsideDialog(event, els.newNoteDialog);
+      });
+      els.newNoteDialog.addEventListener("pointerup", (event) => {
+        if (pressedOutside && outsideDialog(event, els.newNoteDialog)) {
+          closeNewNoteDialog();
+        }
+      });
+    }
 
-    // Return focus explicitly to the trigger button whenever the dialog closes (Escape, Close, Cancel, Backdrop)
+    // Return focus explicitly to the trigger button whenever the dialog closes
     els.newNoteDialog.addEventListener("close", () => {
       const returnTarget = state.lastDialogTrigger || els.newNoteBtn;
       if (returnTarget && typeof returnTarget.focus === "function") {

@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#1d4ed8" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0b1120" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="Offline-first personal reference vault for plain Markdown notes, PDFs, and optional Google Drive sync.">
+  <meta name="description" content="Offline-first personal reference vault for plain-text notes, PDFs, and optional Google Drive sync.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>Reference Vault — Offline Notes &amp; Search</title>
@@ -29,7 +29,7 @@
             <span id="connection-pill-text">Online • Local Vault</span>
           </span>
         </div>
-        <p id="vault-subtitle" class="vault-subtitle">Offline-first plain Markdown notes &amp; PDF search</p>
+        <p id="vault-subtitle" class="vault-subtitle">Offline-first plain-text notes &amp; PDF search</p>
       </div>
       <div class="header-actions">
         <button type="button" id="sync-btn" class="btn btn-secondary" hidden>Sync</button>
@@ -105,21 +105,21 @@
           </div>
           <div id="reader-actions" class="reader-actions" hidden>
             <button type="button" id="edit-btn" class="btn btn-secondary" hidden>Edit Note</button>
-            <button type="button" id="download-md-btn" class="btn btn-secondary" hidden>Download .md</button>
+            <button type="button" id="download-note-btn" class="btn btn-secondary" hidden>Download .txt</button>
             <button type="button" id="delete-doc-btn" class="btn btn-secondary" hidden>Delete</button>
           </div>
         </div>
 
         <div id="reader-empty" class="reader-empty">
           <p>
-            Choose a Markdown note, PDF, or image from the document list to read it offline,
+            Choose a plain-text note, PDF, or image from the document list to read it offline,
             or select <strong>New Note</strong> to create a note or import local files.
           </p>
         </div>
 
         <div id="reader-content" class="reader-content" hidden>
           <div id="doc-read-view" class="doc-read-view">
-            <div id="doc-markdown-body" class="markdown-body" hidden></div>
+            <div id="doc-text-body" class="plain-text-view" tabindex="0" hidden></div>
 
             <div id="doc-pdf-view" class="pdf-view" hidden>
               <div class="pdf-actions">
@@ -179,9 +179,9 @@
           <div id="doc-edit-view" class="doc-edit-view" hidden>
             <form id="edit-form" class="edit-form">
               <div class="field">
-                <label for="edit-textarea">Markdown content</label>
+                <label for="edit-textarea">Note content</label>
                 <p id="edit-hint" class="field-hint">
-                  Edit raw Markdown including YAML frontmatter. Saving updates your local offline vault immediately.
+                  Plain text note. Add optional <code>#tags</code> anywhere (e.g. <code>#home #boiler</code>). Saving updates your local offline vault immediately.
                 </p>
                 <textarea
                   id="edit-textarea"
@@ -218,7 +218,7 @@
   </main>
 
   <footer class="app-footer">
-    <p>Reference Vault PWA • v0.3.0 • Offline-First • Zero Backend</p>
+    <p>Reference Vault PWA • v0.4.0 • Offline-First • Zero Backend</p>
     <p class="footer-note">
       Keep passwords, recovery codes, and sensitive government IDs in a dedicated password manager.
     </p>
@@ -257,34 +257,12 @@
         </div>
 
         <div class="field">
-          <label for="new-note-tags-input">Tags (comma-separated)</label>
-          <input
-            id="new-note-tags-input"
-            name="tags"
-            type="text"
-            autocomplete="off"
-            placeholder="e.g. home, maintenance"
-          >
-        </div>
-
-        <div class="field">
-          <label for="new-note-summary-input">Summary (optional)</label>
-          <input
-            id="new-note-summary-input"
-            name="summary"
-            type="text"
-            autocomplete="off"
-            placeholder="Short one-line summary for _index.md"
-          >
-        </div>
-
-        <div class="field">
-          <label for="new-note-body-input">Note body (Markdown)</label>
+          <label for="new-note-body-input">Notes</label>
           <textarea
             id="new-note-body-input"
             name="body"
             rows="6"
-            placeholder="Write your note in plain Markdown…"
+            placeholder="Write plain text. Add optional #tags anywhere, e.g. #home #boiler."
           ></textarea>
         </div>
 
@@ -311,18 +289,18 @@
       <div class="dialog-divider">
         <h3 class="dialog-subheading">Import local files</h3>
         <p class="field-hint">
-          Add local Markdown (<code>.md</code>, <code>.txt</code>), <code>.pdf</code>, or image files into the folder selected above.
+          Add local plain-text (<code>.txt</code>, <code>.md</code>), <code>.pdf</code>, or image files into the folder selected above.
         </p>
         <div class="file-picker">
           <input
             id="dialog-file-input"
             type="file"
             multiple
-            accept=".md,.txt,.pdf,image/*"
+            accept=".txt,.md,.pdf,image/*"
             class="sr-only sr-only-input"
           >
           <label for="dialog-file-input" class="btn btn-secondary file-upload-label">
-            Choose local files (.md, .pdf, images)
+            Choose local files (.txt, .md, .pdf, images)
           </label>
         </div>
       </div>
@@ -340,7 +318,7 @@
       <section class="dialog-section" aria-labelledby="drive-sync-heading">
         <h3 id="drive-sync-heading" class="dialog-subheading">Google Drive Sync</h3>
         <p id="drive-status-text" class="field-hint">
-          Not connected. Your notes stay offline on this device until you connect Google Drive.
+          Not connected. Your <code>.txt</code> notes stay offline on this device until you connect Google Drive.
         </p>
         <p id="last-sync-text" class="field-hint" hidden></p>
 
@@ -362,11 +340,15 @@
 
           <div class="field">
             <label for="vault-folder-name-input">Drive vault folder name</label>
+            <p id="vault-folder-hint" class="field-hint">
+              Notes sync as plain-text <code>.txt</code> files — Google Drive never converts <code>.txt</code> files to Google Docs.
+            </p>
             <input
               id="vault-folder-name-input"
               name="vaultFolderName"
               type="text"
               autocomplete="off"
+              aria-describedby="vault-folder-hint"
               value="Reference Vault"
             >
           </div>
@@ -422,7 +404,7 @@
       <section class="dialog-section dialog-divider" aria-labelledby="local-tools-heading">
         <h3 id="local-tools-heading" class="dialog-subheading">Local &amp; Offline Tools</h3>
         <p class="field-hint">
-          Manage your local browser vault offline, create portable JSON backups, or download a plain Markdown index.
+          Manage your local browser vault offline, import <code>.txt</code> notes or PDFs, create portable JSON backups, or download <code>_index.md</code>.
         </p>
         <div class="tools-actions">
           <div class="file-picker">
@@ -430,11 +412,11 @@
               id="settings-import-files-input"
               type="file"
               multiple
-              accept=".md,.txt,.pdf,image/*"
+              accept=".txt,.md,.pdf,image/*"
               class="sr-only sr-only-input"
             >
             <label for="settings-import-files-input" class="btn btn-secondary file-upload-label">
-              Import Local Files (.md / .pdf)
+              Import Local Files (.txt / .md / .pdf)
             </label>
           </div>
 

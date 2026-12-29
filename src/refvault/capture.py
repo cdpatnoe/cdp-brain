@@ -9,16 +9,16 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
 
 from refvault.config import is_path_inside
 from refvault.indexer import IndexStats, index_vault
+from refvault.parsers import extract_inline_tags
 from refvault.search import find_documents
 
 _UNSAFE_FILENAME_RE = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]+')
 _WHITESPACE_RE = re.compile(r"\s+")
+_INLINE_TAG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _WINDOWS_RESERVED_STEMS = frozenset(
     {
         "CON",
@@ -62,7 +62,7 @@ def _clean_suffix(suffix: str) -> str:
     return f".{cleaned}"
 
 
-def sanitize_filename(title: str, suffix: str = ".md") -> str:
+def sanitize_filename(title: str, suffix: str = ".txt") -> str:
     """Build a clean, human-readable, cross-platform safe filename.
 
     - Strips path separators, control characters, and Windows/Google Drive unsafe
@@ -105,9 +105,10 @@ def _normalize_tags(tags: Sequence[str]) -> tuple[str, ...]:
     for entry in raw_items:
         for part in str(entry).split(","):
             cleaned = part.strip().strip("'\"").lstrip("#").strip()
-            cleaned = _WHITESPACE_RE.sub(" ", cleaned)
-            if cleaned:
-                items.append(cleaned)
+            cleaned = _WHITESPACE_RE.sub("-", cleaned)
+            cleaned = _INLINE_TAG_CLEAN_RE.sub("", cleaned).strip("-_")
+            if cleaned and cleaned[0].isalpha():
+                items.append(cleaned[:40])
 
     seen: set[str] = set()
     unique: list[str] = []
@@ -148,34 +149,6 @@ def _single_line(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
-def _yaml_scalar(value: str) -> str:
-    clean = _single_line(value)
-    if not clean:
-        return '""'
-    if clean.startswith("[") and clean.endswith("]"):
-        return f'"{clean}"'
-    return clean
-
-
-def _format_frontmatter(
-    *,
-    title: str,
-    tags: tuple[str, ...],
-    updated: str,
-    summary: str,
-) -> str:
-    tags_yaml = ", ".join(tags)
-    lines = [
-        "---",
-        f"title: {_yaml_scalar(title)}",
-        f"tags: [{tags_yaml}]",
-        f"updated: {updated}",
-        f"summary: {_yaml_scalar(summary)}",
-        "---",
-    ]
-    return "\n".join(lines)
-
-
 def _bump_mtime_if_unchanged(path: Path, prev_stat: tuple[int, int] | None) -> None:
     if prev_stat is None:
         return
@@ -187,34 +160,36 @@ def _bump_mtime_if_unchanged(path: Path, prev_stat: tuple[int, int] | None) -> N
         pass
 
 
-def _render_markdown_note(
+def _render_plain_text_note(
     *,
-    title: str,
     tags: tuple[str, ...],
-    updated: str,
     summary: str,
     body: str,
     attachment_name: str | None = None,
 ) -> str:
-    frontmatter = _format_frontmatter(
-        title=title,
-        tags=tags,
-        updated=updated,
-        summary=summary,
-    )
-    sections: list[str] = [frontmatter]
+    """Render a pure headerless plain-text note with optional inline ``#tags``."""
+    sections: list[str] = []
 
+    summary_clean = _single_line(summary)
     body_clean = body.strip()
+
+    if summary_clean and summary_clean != body_clean:
+        sections.append(summary_clean)
+
     if attachment_name is not None:
-        encoded_name = quote(attachment_name)
-        link_line = f"Attachment: [{attachment_name}]({encoded_name})"
-        if body_clean:
-            sections.append(f"{link_line}\n\n{body_clean}")
-        else:
-            sections.append(link_line)
-    elif body_clean:
+        sections.append(f"Attachment: {attachment_name}")
+
+    if body_clean:
         sections.append(body_clean)
 
+    content_so_far = "\n\n".join(sections)
+    existing_tags = {t.lower() for t in extract_inline_tags(content_so_far)}
+    missing_tags = [tag for tag in tags if tag.lower() not in existing_tags]
+    if missing_tags:
+        sections.append(" ".join(f"#{tag}" for tag in missing_tags))
+
+    if not sections:
+        return ""
     return "\n\n".join(sections) + "\n"
 
 
@@ -231,16 +206,16 @@ def add_note(
     move_file: bool = False,
     overwrite: bool = False,
 ) -> AddResult:
-    """Create a Markdown note and/or store an attachment inside the vault, then re-index.
+    """Create a headerless plain-text note and/or store an attachment inside the vault, then re-index.
 
     - Validates that ``folder`` resolves inside ``vault_path`` (preventing path traversal).
     - When ``file_path`` is provided: copies (or moves when ``move_file=True``) the
       attachment into the target folder with a sanitized filename preserving its
       extension. If ``body``, ``tags``, or ``summary`` is also provided (and the
-      attachment is not itself a ``.md`` file), writes a companion ``.md`` note
-      with YAML frontmatter and a relative link to the attachment.
-    - When ``file_path`` is ``None``: writes a UTF-8 ``.md`` file with standard YAML
-      frontmatter (``title``, ``tags``, ``updated``, ``summary``) and body.
+      attachment is not itself a ``.txt`` or ``.md`` file), writes a companion
+      headerless ``.txt`` note referencing the attachment.
+    - When ``file_path`` is ``None``: writes a pure UTF-8 ``.txt`` file (zero YAML
+      frontmatter) with optional inline ``#tags``.
     - Raises :class:`FileExistsError` rather than silently overwriting existing files
       unless ``overwrite=True``.
     - Runs :func:`refvault.indexer.index_vault` so SQLite FTS5 and ``_index.md``
@@ -256,7 +231,6 @@ def add_note(
 
     target_dir = _resolve_folder_in_vault(vault_root, folder)
     clean_tags = _normalize_tags(tags)
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     note_path: Path | None = None
     attachment_path: Path | None = None
@@ -272,12 +246,12 @@ def add_note(
         if not is_path_inside(dest_attachment, vault_root):
             raise ValueError(f"Destination attachment escapes vault root: {dest_attachment}")
 
-        wants_companion = ext.lower() != ".md" and bool(
+        wants_companion = ext.lower() not in (".txt", ".md") and bool(
             body.strip() or clean_tags or summary.strip()
         )
         dest_note: Path | None = None
         if wants_companion:
-            companion_name = sanitize_filename(clean_title, suffix=".md")
+            companion_name = sanitize_filename(clean_title, suffix=".txt")
             dest_note = (target_dir / companion_name).resolve()
             if not is_path_inside(dest_note, vault_root):
                 raise ValueError(f"Companion note escapes vault root: {dest_note}")
@@ -309,10 +283,8 @@ def add_note(
         attachment_path = dest_attachment
 
         if dest_note is not None:
-            note_text = _render_markdown_note(
-                title=clean_title,
+            note_text = _render_plain_text_note(
                 tags=clean_tags,
-                updated=today,
                 summary=summary,
                 body=body,
                 attachment_name=attachment_name,
@@ -326,7 +298,7 @@ def add_note(
             primary_path = dest_attachment
             action = "moved" if move_file else "copied"
     else:
-        note_name = sanitize_filename(clean_title, suffix=".md")
+        note_name = sanitize_filename(clean_title, suffix=".txt")
         dest_note = (target_dir / note_name).resolve()
         if not is_path_inside(dest_note, vault_root):
             raise ValueError(f"Destination note escapes vault root: {dest_note}")
@@ -340,10 +312,8 @@ def add_note(
         )
 
         target_dir.mkdir(parents=True, exist_ok=True)
-        note_text = _render_markdown_note(
-            title=clean_title,
+        note_text = _render_plain_text_note(
             tags=clean_tags,
-            updated=today,
             summary=summary,
             body=body,
         )

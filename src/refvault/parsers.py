@@ -1,4 +1,4 @@
-"""Lightweight Markdown frontmatter and PDF text parsers."""
+"""Lightweight plain-text, legacy Markdown frontmatter, and PDF parsers."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pypdf import PdfReader
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic"})
-SUPPORTED_TEXT_EXTENSIONS = frozenset({".md", ".txt"})
+SUPPORTED_TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 SUPPORTED_PDF_EXTENSIONS = frozenset({".pdf"})
 SUPPORTED_EXTENSIONS = (
     SUPPORTED_TEXT_EXTENSIONS | SUPPORTED_PDF_EXTENSIONS | SUPPORTED_IMAGE_EXTENSIONS
@@ -22,6 +22,7 @@ _HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _MD_DECOR_RE = re.compile(r"[`*_~]+")
 _WHITESPACE_RE = re.compile(r"\s+")
+_INLINE_TAG_RE = re.compile(r"(?:^|[\s(\[])#([A-Za-z][A-Za-z0-9_-]{0,39})", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -58,8 +59,28 @@ def _normalize_tags(raw_tags: list[str]) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def extract_inline_tags(text: str) -> tuple[str, ...]:
+    """Extract optional inline ``#tags`` from plain text or Markdown.
+
+    Matches ``#tag`` tokens preceded by start-of-line/string, whitespace, ``(``,
+    or ``[`` whose body starts with an ASCII letter followed by up to 39 letters,
+    digits, underscores, or hyphens. Pure numbers (``#123``) and URL fragments
+    (``https://example.com#section``) are ignored. Deduplicates case-insensitively
+    while preserving first-seen order.
+    """
+    seen: set[str] = set()
+    tags: list[str] = []
+    for match in _INLINE_TAG_RE.finditer(text):
+        tag = match.group(1)
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            tags.append(tag)
+    return tuple(tags)
+
+
 def parse_frontmatter(text: str) -> tuple[dict[str, str | list[str]], str]:
-    """Parse minimal YAML frontmatter from the start of a Markdown document.
+    """Parse minimal YAML frontmatter from the start of a legacy Markdown document.
 
     Supports scalar ``key: value`` pairs, inline lists ``tags: [a, b]``,
     comma-separated tag strings, and multiline ``- item`` lists without external
@@ -152,6 +173,14 @@ def _strip_control_chars(text: str) -> str:
     return _CONTROL_CHAR_RE.sub("", text)
 
 
+def _clean_plain_snippet(text: str, max_len: int = 120) -> str:
+    text = _strip_control_chars(text)
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1].rstrip() + "…"
+
+
 def _clean_snippet(text: str, max_len: int = 120) -> str:
     text = _strip_control_chars(text)
     text = _MD_LINK_RE.sub(r"\1", text)
@@ -160,6 +189,27 @@ def _clean_snippet(text: str, max_len: int = 120) -> str:
     if len(text) <= max_len:
         return text
     return text[: max_len - 1].rstrip() + "…"
+
+
+def _is_tag_only_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    remainder = _INLINE_TAG_RE.sub("", stripped)
+    return not remainder.strip(" \t,;|()[]")
+
+
+def _extract_plain_text_summary(body: str) -> str:
+    first_non_empty: str | None = None
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if first_non_empty is None:
+            first_non_empty = stripped
+        if not _is_tag_only_line(stripped):
+            return _clean_plain_snippet(stripped)
+    return _clean_plain_snippet(first_non_empty) if first_non_empty else ""
 
 
 def _extract_markdown_summary(body: str) -> str:
@@ -180,7 +230,7 @@ def _extract_markdown_summary(body: str) -> str:
 
 
 def parse_markdown(path: Path, mtime_date: str) -> ParsedDocument:
-    """Parse a Markdown file's frontmatter, title, tags, summary, and body."""
+    """Parse a legacy Markdown file's frontmatter, title, tags, summary, and body."""
     raw_text = path.read_text(encoding="utf-8", errors="replace")
     meta, body = parse_frontmatter(raw_text)
 
@@ -199,9 +249,12 @@ def parse_markdown(path: Path, mtime_date: str) -> ParsedDocument:
         else _extract_markdown_summary(body)
     )
 
+    fm_tags = _extract_tags(meta)
+    tags = fm_tags if fm_tags else extract_inline_tags(body)
+
     return ParsedDocument(
         title=title,
-        tags=_extract_tags(meta),
+        tags=tags,
         updated=updated,
         summary=summary,
         body=body.strip(),
@@ -210,14 +263,17 @@ def parse_markdown(path: Path, mtime_date: str) -> ParsedDocument:
 
 
 def parse_plain_text(path: Path, mtime_date: str) -> ParsedDocument:
-    """Parse a plain text file for full-text indexing."""
-    body = path.read_text(encoding="utf-8", errors="replace").strip()
-    first_line = next((line.strip() for line in body.splitlines() if line.strip()), "")
+    """Parse a headerless plain text (.txt) note for full-text and tag indexing."""
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    if raw_text.startswith("\ufeff"):
+        raw_text = raw_text[1:]
+    clean_text = _strip_control_chars(raw_text).replace("\r\n", "\n").replace("\r", "\n")
+    body = clean_text.strip()
     return ParsedDocument(
         title=path.stem,
-        tags=(),
+        tags=extract_inline_tags(body),
         updated=mtime_date,
-        summary=_clean_snippet(first_line) if first_line else "",
+        summary=_extract_plain_text_summary(body),
         body=body,
         fmt=path.suffix.lower(),
     )

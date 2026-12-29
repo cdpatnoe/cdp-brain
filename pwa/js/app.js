@@ -1,13 +1,11 @@
 /* Reference Vault Offline-First PWA — Accessible UI Controller, IndexedDB & Drive Sync */
 
 import {
-  parseFrontmatter,
-  serializeMarkdown,
   extractSummary,
-  extractFirstHeading,
-  renderMarkdownSafe,
+  getTitleFromRelPath,
+  parsePlainNote,
   renderIndexMarkdown,
-} from "./markdown.js";
+} from "./notes.js";
 import { scanSensitive } from "./privacy.js";
 import { searchDocuments } from "./search.js";
 import { extractPdfTextFromBuffer } from "./pdfText.js";
@@ -34,7 +32,7 @@ import {
 
 const DEFAULT_FOLDERS = ["/", "Home", "Personal IDs", "Taxes", "Travel"];
 const IMAGE_FORMATS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]);
-const TEXT_FORMATS = new Set([".md", ".markdown", ".txt"]);
+const TEXT_FORMATS = new Set([".txt", ".md", ".markdown"]);
 
 const state = {
   docs: [],
@@ -72,12 +70,12 @@ const els = {
   docMeta: document.getElementById("doc-meta"),
   readerActions: document.getElementById("reader-actions"),
   editBtn: document.getElementById("edit-btn"),
-  downloadMdBtn: document.getElementById("download-md-btn"),
+  downloadNoteBtn: document.getElementById("download-note-btn"),
   deleteDocBtn: document.getElementById("delete-doc-btn"),
   readerEmpty: document.getElementById("reader-empty"),
   readerContent: document.getElementById("reader-content"),
   docReadView: document.getElementById("doc-read-view"),
-  docMarkdownBody: document.getElementById("doc-markdown-body"),
+  docTextBody: document.getElementById("doc-text-body"),
   docPdfView: document.getElementById("doc-pdf-view"),
   openPdfLink: document.getElementById("open-pdf-link"),
   downloadPdfLink: document.getElementById("download-pdf-link"),
@@ -106,8 +104,6 @@ const els = {
   newNoteForm: document.getElementById("new-note-form"),
   newNoteTitleInput: document.getElementById("new-note-title-input"),
   newNoteFolderSelect: document.getElementById("new-note-folder-select"),
-  newNoteTagsInput: document.getElementById("new-note-tags-input"),
-  newNoteSummaryInput: document.getElementById("new-note-summary-input"),
   newNoteBodyInput: document.getElementById("new-note-body-input"),
   newNotePrivacyAlert: document.getElementById("new-note-privacy-alert"),
   newNotePrivacyList: document.getElementById("new-note-privacy-list"),
@@ -202,7 +198,7 @@ function isImageDoc(doc) {
   return IMAGE_FORMATS.has(normalizeFormat(doc));
 }
 
-function sanitizeFilename(title, suffix = ".md") {
+function sanitizeFilename(title, suffix = ".txt") {
   const cleaned = String(title || "")
     .replace(/[\u0000-\u001f\u007f]/g, "")
     .replace(/[\\/:*?"<>|]/g, " ")
@@ -215,21 +211,6 @@ function sanitizeFilename(title, suffix = ".md") {
     return stem;
   }
   return `${stem}${safeSuffix}`;
-}
-
-function parseTagsString(raw) {
-  const seen = new Set();
-  const tags = [];
-  for (const part of String(raw || "").split(",")) {
-    const cleaned = part.trim().replace(/^#/, "");
-    if (!cleaned) continue;
-    const key = cleaned.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      tags.push(cleaned);
-    }
-  }
-  return tags;
 }
 
 function buildUniqueRelPath(folder, filename, existingPaths) {
@@ -276,22 +257,6 @@ function triggerFileDownload(filename, content, mimeType = "text/plain;charset=u
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function resolveRelativeVaultPath(baseRelPath, linkTarget) {
-  const baseParts = String(baseRelPath || "").split("/");
-  baseParts.pop();
-  const targetParts = String(linkTarget || "").split("/");
-  const stack = [...baseParts];
-  for (const part of targetParts) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      if (stack.length > 0) stack.pop();
-    } else {
-      stack.push(part);
-    }
-  }
-  return stack.join("/");
 }
 
 function renderPrivacyFindings(listEl, findings) {
@@ -380,11 +345,11 @@ function updateConnectionStatus() {
 
   if (connected) {
     els.driveStatusText.textContent = online
-      ? "Connected to Google Drive. Select Sync Now to pull updates and push local changes."
+      ? "Connected to Google Drive. Select Sync Now to pull updates and push local .txt notes."
       : "Connected to Google Drive (currently offline). Changes are queued locally until you reconnect.";
   } else {
     els.driveStatusText.textContent =
-      "Not connected. Your notes stay offline on this device until you connect Google Drive.";
+      "Not connected. Your .txt notes stay offline on this device until you connect Google Drive.";
   }
 
   const lastSyncAt = state.settings?.lastSyncAt;
@@ -435,7 +400,7 @@ function rebuildMetadataLists() {
   const dirtyCount = state.docs.filter((d) => d.dirty).length;
   const unsyncedSuffix = dirtyCount > 0 ? ` • ${dirtyCount} unsynced` : "";
   els.vaultSubtitle.textContent =
-    `${total} offline ${total === 1 ? "document" : "documents"}${unsyncedSuffix} • Plain Markdown & PDF`;
+    `${total} offline ${total === 1 ? "document" : "documents"}${unsyncedSuffix} • Plain Text & PDF`;
 
   populateFilterSelects();
 }
@@ -608,16 +573,7 @@ function enterEditMode() {
   resetEditPrivacyBanner();
 
   const doc = state.currentDoc;
-  const serialized = serializeMarkdown(
-    {
-      title: doc.title || "",
-      tags: Array.isArray(doc.tags) ? doc.tags : [],
-      updated: doc.updated || todayIsoDate(),
-      summary: doc.summary || "",
-    },
-    doc.body || ""
-  );
-  els.editTextarea.value = serialized;
+  els.editTextarea.value = doc.body || "";
   els.docReadView.hidden = true;
   els.docEditView.hidden = false;
   els.editBtn.hidden = true;
@@ -651,7 +607,7 @@ async function renderDocumentView(doc) {
   els.readerActions.hidden = false;
   els.docMeta.hidden = false;
 
-  const title = doc.title || doc.relPath;
+  const title = doc.title || getTitleFromRelPath(doc.relPath) || doc.relPath;
   els.readerHeading.textContent = title;
   document.title = `${title} | Reference Vault`;
 
@@ -692,8 +648,8 @@ async function renderDocumentView(doc) {
   }
 
   // Reset all viewer panes
-  els.docMarkdownBody.hidden = true;
-  els.docMarkdownBody.textContent = "";
+  els.docTextBody.hidden = true;
+  els.docTextBody.textContent = "";
   els.docPdfView.hidden = true;
   els.docPdfFrame.src = "about:blank";
   els.pdfFrameWrap.hidden = true;
@@ -708,14 +664,16 @@ async function renderDocumentView(doc) {
 
   const editable = isEditableDoc(doc);
   els.editBtn.hidden = !editable;
-  els.downloadMdBtn.hidden = !editable;
+  els.downloadNoteBtn.hidden = !editable;
+  if (editable) {
+    const downloadExt = fmt === ".md" || fmt === ".markdown" ? fmt : ".txt";
+    els.downloadNoteBtn.textContent = `Download ${downloadExt}`;
+  }
   els.deleteDocBtn.hidden = false;
 
   if (editable) {
-    els.docMarkdownBody.hidden = false;
-    // Pre-sanitized HTML rendered exclusively by renderMarkdownSafe(..., 3)
-    // Heading base level 3 keeps heading hierarchy strictly valid under h2!
-    els.docMarkdownBody.innerHTML = renderMarkdownSafe(doc.body || "", 3);
+    els.docTextBody.hidden = false;
+    els.docTextBody.textContent = doc.body || "";
   } else if (isPdfDoc(doc)) {
     els.docPdfView.hidden = false;
     const rawBlob = await getBlob(doc.relPath).catch(() => null);
@@ -771,10 +729,8 @@ async function renderDocumentView(doc) {
       els.downloadImageLink.hidden = true;
     }
   } else {
-    els.docMarkdownBody.hidden = false;
-    const p = document.createElement("p");
-    p.textContent = doc.summary || "Preview is not available for this file format.";
-    els.docMarkdownBody.appendChild(p);
+    els.docTextBody.hidden = false;
+    els.docTextBody.textContent = doc.summary || "Preview is not available for this file format.";
   }
 
   renderDocumentList();
@@ -835,8 +791,9 @@ async function saveCurrentNote(event) {
   if (!state.currentDoc) return;
   clearInlineError(els.editError);
 
-  const rawText = els.editTextarea.value;
-  const findings = scanSensitive(rawText, state.currentDoc.relPath);
+  const doc = state.currentDoc;
+  const newText = els.editTextarea.value;
+  const findings = scanSensitive(newText, doc.relPath);
   if (findings.length > 0 && !els.editPrivacyConfirm.checked) {
     renderPrivacyFindings(els.editPrivacyList, findings);
     els.editPrivacyAlert.hidden = false;
@@ -849,26 +806,12 @@ async function saveCurrentNote(event) {
 
   els.saveNoteBtn.disabled = true;
   try {
-    const parsed = parseFrontmatter(rawText);
-    const body = parsed.body ?? rawText;
-    const meta = parsed.meta || {};
-    const title = meta.title || extractFirstHeading(body) || state.currentDoc.title;
-    const tags = Array.isArray(meta.tags) ? meta.tags : [];
-    const updated = todayIsoDate();
-    const summary = meta.summary || extractSummary(body);
-    const fullSerialized = serializeMarkdown({ title, tags, updated, summary }, body);
-
-    const updatedDoc = {
-      ...state.currentDoc,
-      title,
-      tags,
-      updated,
-      summary,
-      body,
-      size: new Blob([fullSerialized]).size,
-      mtimeMs: Date.now(),
+    const updatedDoc = parsePlainNote(doc.relPath, newText, Date.now(), {
+      driveFileId: doc.driveFileId || "",
+      driveModifiedTime: doc.driveModifiedTime || "",
       dirty: true,
-    };
+      source: doc.source || "local",
+    });
 
     await putDocument(updatedDoc);
     await reloadVault({ announceResults: false });
@@ -883,20 +826,15 @@ async function saveCurrentNote(event) {
   }
 }
 
-function handleDownloadCurrentMarkdown() {
+function handleDownloadCurrentNote() {
   if (!state.currentDoc || !isEditableDoc(state.currentDoc)) return;
   const doc = state.currentDoc;
-  const content = serializeMarkdown(
-    {
-      title: doc.title || "",
-      tags: Array.isArray(doc.tags) ? doc.tags : [],
-      updated: doc.updated || todayIsoDate(),
-      summary: doc.summary || "",
-    },
-    doc.body || ""
-  );
-  const filename = doc.relPath.split("/").pop() || sanitizeFilename(doc.title, ".md");
-  triggerFileDownload(filename, content, "text/markdown;charset=utf-8");
+  const fmt = normalizeFormat(doc);
+  const ext = fmt === ".md" || fmt === ".markdown" ? fmt : ".txt";
+  const content = doc.body || "";
+  const filename = doc.relPath.split("/").pop() || sanitizeFilename(doc.title, ext);
+  const mimeType = ext === ".txt" ? "text/plain;charset=utf-8" : "text/markdown;charset=utf-8";
+  triggerFileDownload(filename, content, mimeType);
   announce(`Downloaded ${filename}`);
 }
 
@@ -919,7 +857,7 @@ async function handleDeleteCurrentDocument() {
   }
 }
 
-// ---- Local File Import (.md, .txt, .pdf, images) ----
+// ---- Local File Import (.txt, .md, .pdf, images) ----
 
 async function importLocalFiles(fileList, targetFolder = "/") {
   const files = Array.from(fileList || []);
@@ -931,7 +869,7 @@ async function importLocalFiles(fileList, targetFolder = "/") {
   let firstImportedPath = null;
 
   for (const file of files) {
-    const ext = normalizeFormat(file.name) || (file.type === "application/pdf" ? ".pdf" : ".md");
+    const ext = normalizeFormat(file.name) || (file.type === "application/pdf" ? ".pdf" : ".txt");
     const safeName = sanitizeFilename(file.name.replace(/\.[^.]+$/, ""), ext);
     const relPath = buildUniqueRelPath(folder, safeName, existingPaths);
     existingPaths.add(relPath);
@@ -941,37 +879,19 @@ async function importLocalFiles(fileList, targetFolder = "/") {
 
     if (TEXT_FORMATS.has(ext) || file.type.startsWith("text/")) {
       const rawText = await file.text();
-      const parsed = parseFrontmatter(rawText);
-      const body = parsed.body ?? rawText;
-      const meta = parsed.meta || {};
-      const fallbackTitle = safeName.replace(/\.[^.]+$/, "");
-      const title = meta.title || extractFirstHeading(body) || fallbackTitle;
-      const summary = meta.summary || extractSummary(body);
-
-      const doc = {
-        relPath,
-        folder,
-        title,
-        tags: Array.isArray(meta.tags) ? meta.tags : [],
-        format: ext || ".md",
-        updated: meta.updated || updated,
-        summary,
-        body,
-        pdfText: "",
-        size: file.size,
-        mtimeMs: nowMs,
+      const doc = parsePlainNote(relPath, rawText, nowMs, {
         driveFileId: "",
         driveModifiedTime: "",
         dirty: true,
         source: "local",
-      };
+      });
       await putDocument(doc);
       importedCount += 1;
       if (!firstImportedPath) firstImportedPath = relPath;
     } else if (ext === ".pdf" || file.type === "application/pdf") {
       const buffer = await file.arrayBuffer();
       const pdfText = await extractPdfTextFromBuffer(buffer).catch(() => "");
-      const title = safeName.replace(/\.pdf$/i, "");
+      const title = getTitleFromRelPath(relPath);
       const doc = {
         relPath,
         folder,
@@ -994,7 +914,7 @@ async function importLocalFiles(fileList, targetFolder = "/") {
       importedCount += 1;
       if (!firstImportedPath) firstImportedPath = relPath;
     } else if (IMAGE_FORMATS.has(ext) || file.type.startsWith("image/")) {
-      const title = safeName.replace(/\.[^.]+$/, "");
+      const title = getTitleFromRelPath(relPath);
       const doc = {
         relPath,
         folder,
@@ -1072,14 +992,10 @@ async function handleCreateNote(event) {
   }
 
   const folder = els.newNoteFolderSelect.value || "/";
-  const tags = parseTagsString(els.newNoteTagsInput.value);
   const bodyRaw = els.newNoteBodyInput.value || "";
-  const body = bodyRaw.trim() ? bodyRaw : `# ${title}\n`;
-  const summary = els.newNoteSummaryInput.value.trim() || extractSummary(body);
-  const updated = todayIsoDate();
-  const fullMarkdown = serializeMarkdown({ title, tags, updated, summary }, body);
+  const filename = sanitizeFilename(title, ".txt");
 
-  const findings = scanSensitive(fullMarkdown, `${title}.md`);
+  const findings = scanSensitive(bodyRaw, filename);
   if (findings.length > 0 && !els.newNotePrivacyConfirm.checked) {
     renderPrivacyFindings(els.newNotePrivacyList, findings);
     els.newNotePrivacyAlert.hidden = false;
@@ -1093,26 +1009,14 @@ async function handleCreateNote(event) {
   els.createNoteSubmitBtn.disabled = true;
   try {
     const existingPaths = new Set(state.docs.map((d) => d.relPath));
-    const filename = sanitizeFilename(title, ".md");
     const relPath = buildUniqueRelPath(folder, filename, existingPaths);
 
-    const doc = {
-      relPath,
-      folder,
-      title,
-      tags,
-      format: ".md",
-      updated,
-      summary,
-      body,
-      pdfText: "",
-      size: new Blob([fullMarkdown]).size,
-      mtimeMs: Date.now(),
+    const doc = parsePlainNote(relPath, bodyRaw, Date.now(), {
       driveFileId: "",
       driveModifiedTime: "",
       dirty: true,
       source: "local",
-    };
+    });
 
     await putDocument(doc);
     closeNewNoteDialog();
@@ -1424,7 +1328,7 @@ function bindEvents() {
 
   // Reader & editor actions
   els.editBtn.addEventListener("click", enterEditMode);
-  els.downloadMdBtn.addEventListener("click", handleDownloadCurrentMarkdown);
+  els.downloadNoteBtn.addEventListener("click", handleDownloadCurrentNote);
   els.deleteDocBtn.addEventListener("click", handleDeleteCurrentDocument);
   els.cancelEditBtn.addEventListener("click", () => {
     exitEditMode();
@@ -1437,19 +1341,6 @@ function bindEvents() {
   els.editTextarea.addEventListener("input", () => {
     if (!els.editPrivacyAlert.hidden) {
       els.editPrivacyConfirm.checked = false;
-    }
-  });
-
-  // Relative vault links inside rendered Markdown
-  els.docMarkdownBody.addEventListener("click", (event) => {
-    const target =
-      event.target instanceof Element ? event.target.closest("a[data-vault-link]") : null;
-    if (!target || !state.currentDoc) return;
-    event.preventDefault();
-    const rawLink = target.getAttribute("data-vault-link") || "";
-    const resolved = resolveRelativeVaultPath(state.currentDoc.relPath, rawLink);
-    if (resolved) {
-      openDocument(resolved, { announceOpen: true });
     }
   });
 

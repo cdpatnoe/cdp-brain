@@ -9,7 +9,7 @@
  * unavailable (e.g., Node.js unit tests). Zero external dependencies.
  */
 
-import { extractSummary, parseFrontmatter } from './markdown.js';
+import { getTitleFromRelPath, parsePlainNote } from './notes.js';
 
 const DB_NAME = 'RefVaultDB';
 const DB_VERSION = 1;
@@ -86,9 +86,9 @@ function normalizeDocRecord(doc) {
   return {
     relPath,
     folder,
-    title: String(doc.title ?? '').trim() || relPath.split('/').pop(),
+    title: String(doc.title ?? '').trim() || getTitleFromRelPath(relPath) || relPath.split('/').pop(),
     tags,
-    format: String(doc.format ?? '.md').toLowerCase(),
+    format: String(doc.format ?? '.txt').toLowerCase(),
     updated: String(doc.updated ?? new Date().toISOString().slice(0, 10)),
     summary: String(doc.summary ?? ''),
     body: String(doc.body ?? ''),
@@ -296,117 +296,77 @@ export async function deleteBlob(relPath) {
 }
 
 function buildStarterNotes() {
-  const today = '2026-12-29';
   return [
     {
-      relPath: 'README.md',
-      folder: '/',
+      relPath: 'README.txt',
       raw: [
-        '---',
-        'title: Reference Vault Guide',
-        'tags: [guide, setup]',
-        `updated: ${today}`,
-        'summary: Folder conventions and offline-first workflow for Reference Vault.',
-        '---',
+        'A lightweight, offline-first personal reference vault backed by plain .txt notes, original PDFs, and optional Google Drive sync.',
         '',
-        '# Reference Vault',
+        'Folder Layout:',
+        '- Home/ — Appliance manuals, paint codes, warranties, and maintenance checklists.',
+        '- Travel/ — Packing lists, rail tickets, itineraries, and loyalty notes.',
+        '- Taxes/ — Filing deadlines, expense checklists, and yearly summaries.',
+        '- Personal IDs/ — Optional non-secret membership references. Keep logins and government IDs in a dedicated manager.',
         '',
-        'A lightweight, offline-first personal reference vault backed by plain Markdown (`.md`) files, original PDFs, and optional Google Drive sync.',
+        'How It Works:',
+        '- Filename is the note title (e.g. Boiler Manual Notes.txt).',
+        '- Folder is the category, and file modified time is the updated date.',
+        '- Add optional #tags anywhere in the text for instant filtering.',
+        '- No frontmatter or formatting syntax required — open and edit in any plain text editor on macOS, Android, or the web.',
         '',
-        '## Folder Layout',
-        '',
-        '- **Home/** — Appliance manuals, paint codes, warranties, and maintenance checklists.',
-        '- **Travel/** — Packing lists, rail tickets, itineraries, and loyalty notes.',
-        '- **Taxes/** — Filing deadlines, expense checklists, and yearly summaries.',
-        '- **Personal IDs/** — Optional non-secret membership references. Keep passwords and government IDs in a dedicated password manager.',
-        '',
-        '## Conventions',
-        '',
-        '1. Use clear, human-readable filenames such as `Boiler Manual Notes.md`.',
-        '2. Keep notes in raw Markdown so they open cleanly in Obsidian, VS Code, and any text editor.',
-        '3. Sync with Google Drive whenever you want an updated copy across macOS and Android.',
+        '#guide #setup',
         '',
       ].join('\n'),
     },
     {
-      relPath: 'Home/Boiler Manual Notes.md',
-      folder: 'Home',
+      relPath: 'Home/Boiler Manual Notes.txt',
       raw: [
-        '---',
-        'title: Boiler Manual Notes',
-        'tags: [home, boiler, maintenance]',
-        `updated: ${today}`,
-        'summary: Annual service interval, pressure gauge target, and reset procedure.',
-        '---',
+        'Keep the system pressure gauge in the green zone (1.2 to 1.5 bar) when cold.',
         '',
-        '# Boiler Manual Notes',
+        'Reset Checklist:',
+        '- Check cold pressure gauge reads above 1.0 bar',
+        '- Confirm thermostat schedule is set to Auto',
+        '- Hold the Reset button for 3 seconds and release',
         '',
-        'Keep the system pressure gauge in the green zone (`1.2` to `1.5 bar`) when cold.',
+        'Service Schedule:',
+        '- Annual boiler inspection: every 12 months (book in September before winter)',
+        '- Bleed upstairs radiators: autumn (check pressure afterwards)',
         '',
-        '## Reset Checklist',
-        '',
-        '- [x] Check cold pressure gauge reads above 1.0 bar',
-        '- [ ] Confirm thermostat schedule is set to Auto',
-        '- [ ] Hold the Reset button for 3 seconds and release',
-        '',
-        '## Service Schedule',
-        '',
-        '| Task | Frequency | Notes |',
-        '| :--- | :--- | :--- |',
-        '| Annual boiler inspection | Every 12 months | Book in September before winter |',
-        '| Bleed upstairs radiators | Autumn | Check pressure afterwards |',
+        '#home #boiler #maintenance',
         '',
       ].join('\n'),
     },
     {
-      relPath: 'Travel/Eurostar Packing Checklist.md',
-      folder: 'Travel',
+      relPath: 'Travel/Eurostar Packing Checklist.txt',
       raw: [
-        '---',
-        'title: Eurostar Packing Checklist',
-        'tags: [travel, packing, eurostar]',
-        `updated: ${today}`,
-        'summary: Quick St Pancras departure checklist and cabin bag essentials.',
-        '---',
-        '',
-        '# Eurostar Packing Checklist',
-        '',
         'Arrive at London St Pancras International at least 60 minutes before departure.',
         '',
-        '## Essentials',
+        'Essentials:',
+        '- Valid travel photo ID and digital rail ticket',
+        '- EU Type C plug adapter and USB-C cable',
+        '- Refillable water bottle (empty before security if required)',
+        '- Compact umbrella and layered jacket',
         '',
-        '- [x] Valid travel photo ID and digital rail ticket',
-        '- [x] EU Type C plug adapter and USB-C cable',
-        '- [ ] Refillable water bottle (empty before security if required)',
-        '- [ ] Compact umbrella and layered jacket',
+        'Tip: Download offline station maps before boarding so directions work immediately on arrival.',
         '',
-        '> Tip: Download offline station maps before boarding so directions work immediately on arrival.',
+        '#travel #packing #eurostar',
         '',
       ].join('\n'),
     },
     {
-      relPath: 'Taxes/HMRC Key Dates.md',
-      folder: 'Taxes',
+      relPath: 'Taxes/HMRC Key Dates.txt',
       raw: [
-        '---',
-        'title: HMRC Key Dates',
-        'tags: [taxes, hmrc, dates]',
-        `updated: ${today}`,
-        'summary: UK Self Assessment tax year milestones and filing deadlines.',
-        '---',
-        '',
-        '# HMRC Key Dates',
-        '',
         'Key UK Self Assessment calendar milestones for personal record-keeping.',
         '',
-        '| Milestone | Date | Reminder |',
-        '| :--- | :--- | :--- |',
-        '| Tax year starts | 6 April | Create new folder for receipts and statements |',
-        '| Second payment on account | 31 July | Review mid-year tax estimate |',
-        '| Paper return deadline | 31 October | Online filing gives three extra months |',
-        '| Online filing & balance due | 31 January | File early to avoid January rush |',
+        'Milestones:',
+        '- 6 April: Tax year starts — create a new folder for receipts and statements.',
+        '- 31 July: Second payment on account — review mid-year tax estimate.',
+        '- 31 October: Paper return deadline — online filing gives three extra months.',
+        '- 31 January: Online filing and balance due — file early to avoid the January rush.',
         '',
-        'Store login credentials and government reference identifiers in a dedicated password manager rather than plain notes.',
+        'Store login credentials and government reference identifiers in a dedicated credential manager rather than plain notes.',
+        '',
+        '#taxes #hmrc #dates',
         '',
       ].join('\n'),
     },
@@ -414,7 +374,8 @@ function buildStarterNotes() {
 }
 
 /**
- * Seed 4 clean starter `.md` notes ONLY when the vault database has 0 documents.
+ * Seed 4 clean headerless starter `.txt` notes ONLY when the vault database has
+ * 0 documents.
  *
  * @returns {Promise<boolean>} `true` if seeded, `false` if the vault already had documents.
  */
@@ -425,28 +386,13 @@ export async function seedStarterVaultIfEmpty() {
   }
 
   const now = Date.now();
-  const encoder = new TextEncoder();
 
   for (const item of buildStarterNotes()) {
-    const { meta, body } = parseFrontmatter(item.raw);
-    const bytes = encoder.encode(item.raw);
-    await putDocument({
-      relPath: item.relPath,
-      folder: item.folder,
-      title: meta.title,
-      tags: meta.tags,
-      format: '.md',
-      updated: meta.updated,
-      summary: meta.summary || extractSummary(body),
-      body,
-      pdfText: '',
-      size: bytes.byteLength,
-      mtimeMs: now,
-      driveFileId: '',
-      driveModifiedTime: '',
+    const note = parsePlainNote(item.relPath, item.raw, now, {
       dirty: false,
       source: 'starter',
     });
+    await putDocument(note);
   }
 
   return true;

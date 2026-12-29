@@ -1,5 +1,5 @@
 /* Reference Vault Offline-First PWA Service Worker */
-const CACHE_NAME = "refvault-pwa-v1";
+const CACHE_NAME = "refvault-pwa-v2";
 
 const APP_SHELL_ASSETS = [
   "./",
@@ -10,7 +10,7 @@ const APP_SHELL_ASSETS = [
   "./icon-192.png",
   "./icon-512.png",
   "./js/app.js",
-  "./js/markdown.js",
+  "./js/notes.js",
   "./js/privacy.js",
   "./js/search.js",
   "./js/pdfText.js",

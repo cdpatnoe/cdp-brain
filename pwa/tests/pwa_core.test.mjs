@@ -2,13 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  extractFirstHeading,
+  extractInlineTags,
   extractSummary,
-  parseFrontmatter,
+  getTitleFromRelPath,
+  parsePlainNote,
   renderIndexMarkdown,
-  renderMarkdownSafe,
-  serializeMarkdown,
-} from '../js/markdown.js';
+  stripControlChars,
+} from '../js/notes.js';
 import { REDACTED_TOKEN, scanSensitive } from '../js/privacy.js';
 import { normalizeQueryTerms, searchDocuments } from '../js/search.js';
 import { extractPdfTextFromBuffer } from '../js/pdfText.js';
@@ -96,162 +96,125 @@ async function buildFlatePdfBuffer(contentStreamText) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Markdown frontmatter, serialization, safe rendering, and _index.md
+// 1. Plain-text notes: stripControlChars, inline #tags, summary, parsePlainNote, _index.md
 // ---------------------------------------------------------------------------
 
-test('parseFrontmatter handles BOM, control chars, inline, comma, and multiline tags', () => {
-  const inlineDoc =
-    '\ufeff---\n' +
-    'title: "Boiler\x07 Manual Notes"\n' +
-    'tags: [home, "#boiler", Boiler, maintenance]\n' +
-    'updated: 2026-12-29\n' +
-    'summary: Service interval and reset.\n' +
-    '---\n\n# Boiler Manual\n\nKeep pressure at 1.5 bar.\n';
-
-  const parsed = parseFrontmatter(inlineDoc);
-  assert.equal(parsed.meta.title, 'Boiler Manual Notes');
-  assert.deepEqual(parsed.meta.tags, ['home', 'boiler', 'maintenance']);
-  assert.equal(parsed.meta.updated, '2026-12-29');
-  assert.equal(parsed.meta.summary, 'Service interval and reset.');
-  assert.match(parsed.body, /^# Boiler Manual/);
-
-  const multilineDoc =
-    '---\n' +
-    'title: Eurostar Checklist\n' +
-    'tags:\n' +
-    '  - travel\n' +
-    '  - "#eurostar"\n' +
-    '  - packing\n' +
-    '---\nPack light.\n';
-  const multi = parseFrontmatter(multilineDoc);
-  assert.deepEqual(multi.meta.tags, ['travel', 'eurostar', 'packing']);
-
-  const commaDoc = '---\ntitle: Tax Notes\ntags: taxes, hmrc, 2026\n...\nBody line.\n';
-  const comma = parseFrontmatter(commaDoc);
-  assert.deepEqual(comma.meta.tags, ['taxes', 'hmrc', '2026']);
-  assert.equal(comma.body, 'Body line.\n');
+test('stripControlChars strips leading BOM and NUL/C0/DEL control chars while keeping tabs/newlines', () => {
+  const raw = '\ufeffHello\x00 \x07World\tLine1\nLine2\x1f!\x7f';
+  assert.equal(stripControlChars(raw), 'Hello World\tLine1\nLine2!');
+  assert.equal(stripControlChars(null), '');
 });
 
-test('serializeMarkdown roundtrips cleanly through parseFrontmatter', () => {
-  const serialized = serializeMarkdown(
-    {
-      title: 'Home: Boiler Notes',
-      tags: ['home', '#boiler', 'home'],
-      updated: '2026-12-29',
-      summary: 'Reset steps & engineer number',
-    },
-    '# Boiler\n\nHold reset for 3s.'
-  );
-  const parsed = parseFrontmatter(serialized);
-  assert.equal(parsed.meta.title, 'Home: Boiler Notes');
-  assert.deepEqual(parsed.meta.tags, ['home', 'boiler']);
-  assert.equal(parsed.meta.updated, '2026-12-29');
-  assert.equal(parsed.meta.summary, 'Reset steps & engineer number');
-  assert.equal(parsed.body.trim(), '# Boiler\n\nHold reset for 3s.');
-});
-
-test('extractFirstHeading and extractSummary skip code fences and strip markdown syntax', () => {
-  const md = [
-    '```markdown',
-    '# Not a real heading',
-    '```',
-    '',
-    '# Real Heading',
-    '',
-    '| Col | Val |',
-    '| --- | --- |',
-    '---',
-    '- [x] Check [Boiler Guide](https://example.com) for **pressure** `1.5 bar`\x07',
+test('extractInlineTags finds inline #tags, deduplicates case-insensitively, and ignores numbers/URL fragments', () => {
+  const text = [
+    '\ufeff#Home #boiler (#maintenance) [#heating_2026]',
+    'Check pressure at https://example.com#section and foo#notatag.',
+    'Ignore issue #123 and pure #999999 numbers.',
+    'Duplicate tags: #home #BOILER #Boiler #new-tag.',
   ].join('\n');
 
-  assert.equal(extractFirstHeading(md), 'Real Heading');
-  assert.equal(extractSummary(md), 'Check Boiler Guide for pressure 1.5 bar');
-  assert.equal(extractSummary('A'.repeat(200), 20).length, 20);
-  assert.ok(extractSummary('A'.repeat(200), 20).endsWith('…'));
+  assert.deepEqual(extractInlineTags(text), [
+    'Home',
+    'boiler',
+    'maintenance',
+    'heating_2026',
+    'new-tag',
+  ]);
+  assert.deepEqual(extractInlineTags('No tags here, just #123 and https://x.com#sec'), []);
 });
 
-test('renderMarkdownSafe prevents XSS and renders headings, tables, checkboxes, and safe links', () => {
-  const hostileMd = [
-    '# Title',
+test('extractSummary skips tag-only lines, falls back when all lines are tags, and truncates cleanly', () => {
+  const noteWithLeadingTags = [
     '',
-    '## Subheading',
+    '  #home #boiler #maintenance  ',
     '',
-    '<script>alert(1)</script><img src=x onerror=alert(2)>',
-    '',
-    'Bad links: [click](javascript:alert(1)), [obf](java\tscript:alert(2)), [data](data:text/html,<svg/onload=alert(3)>), [vb](vbscript:msgbox(1)), [proto](//evil.example)',
-    '',
-    'Good links: [Docs](https://example.com/guide) and [Boiler](Home/Boiler.md) and [Top](#top)',
-    '',
-    '- [x] Completed **step** with `code`',
-    '- [ ] Pending *item*',
-    '',
-    '| Item | Status |',
-    '| :--- | :--- |',
-    '| Filter | Clean |',
-    '',
-    '> Quoted note',
-    '',
-    '---',
+    'Keep\x07 system   pressure at 1.5 bar when cold.',
+    'Second line.',
   ].join('\n');
-
-  const html = renderMarkdownSafe(hostileMd, 3);
-
-  // Strict XSS safety
-  assert.doesNotMatch(html, /<script/i);
-  assert.doesNotMatch(html, /<img/i);
-  assert.doesNotMatch(html, /javascript:/i);
-  assert.doesNotMatch(html, /vbscript:/i);
-  assert.doesNotMatch(html, /data:text\/html/i);
-  assert.doesNotMatch(html, /href="\/\/evil\.example"/i);
-  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
-
-  // Heading base level offset (3 -> h3, h4, no h1/h2)
-  assert.ok(html.includes('<h3>Title</h3>'));
-  assert.ok(html.includes('<h4>Subheading</h4>'));
-  assert.doesNotMatch(html, /<h[12]>/);
-
-  // Safe links
-  assert.ok(
-    html.includes('<a href="https://example.com/guide" target="_blank" rel="noopener noreferrer">Docs</a>')
+  assert.equal(
+    extractSummary(noteWithLeadingTags),
+    'Keep system pressure at 1.5 bar when cold.'
   );
-  assert.ok(html.includes('data-vault-link="Home/Boiler.md"'));
-  assert.ok(html.includes('<a href="#top">Top</a>'));
 
-  // Accessible checkboxes, inline formatting, table, blockquote, hr
-  assert.ok(html.includes('Completed: </span>Completed <strong>step</strong> with <code>code</code>'));
-  assert.ok(html.includes('Not completed: </span>Pending <em>item</em>'));
-  assert.ok(html.includes('<th scope="col">Item</th>'));
-  assert.ok(html.includes('<td>Clean</td>'));
-  assert.ok(html.includes('<blockquote><p>Quoted note</p></blockquote>'));
-  assert.ok(html.includes('<hr>'));
+  // Falls back to first non-empty line when every line is solely #tags
+  const onlyTags = '\n  #home   #boiler \n#maintenance\n';
+  assert.equal(extractSummary(onlyTags), '#home #boiler');
+
+  // Truncation with ellipsis
+  const truncated = extractSummary('A'.repeat(200), 20);
+  assert.equal(truncated.length, 20);
+  assert.ok(truncated.endsWith('…'));
+
+  // Empty / whitespace input
+  assert.equal(extractSummary('   \n\t\n  '), '');
+});
+
+test('getTitleFromRelPath derives clean title stems from vault paths', () => {
+  assert.equal(getTitleFromRelPath('Home/Boiler Manual Notes.txt'), 'Boiler Manual Notes');
+  assert.equal(getTitleFromRelPath('README.txt'), 'README');
+  assert.equal(getTitleFromRelPath('Archive/Tax.2026.v2.txt'), 'Tax.2026.v2');
+  assert.equal(getTitleFromRelPath('Quick Note'), 'Quick Note');
+});
+
+test('parsePlainNote parses headerless .txt notes using filename as title, folder as category, and mtime as updated', () => {
+  const mtimeMs = Date.parse('2026-12-29T10:30:00.000Z');
+  const raw =
+    '\ufeff#home #boiler\r\n\r\nKeep pressure at 1.2 to 1.5 bar\x07.\r\nHold reset for 3s. #Boiler #maintenance\r\n';
+
+  const doc = parsePlainNote('Home/Boiler Manual Notes.txt', raw, mtimeMs, {
+    dirty: true,
+    source: 'local',
+  });
+
+  assert.equal(doc.relPath, 'Home/Boiler Manual Notes.txt');
+  assert.equal(doc.folder, 'Home');
+  assert.equal(doc.title, 'Boiler Manual Notes');
+  assert.equal(doc.format, '.txt');
+  assert.equal(doc.updated, '2026-12-29');
+  assert.deepEqual(doc.tags, ['home', 'boiler', 'maintenance']);
+  assert.equal(doc.summary, 'Keep pressure at 1.2 to 1.5 bar.');
+  assert.equal(
+    doc.body,
+    '#home #boiler\n\nKeep pressure at 1.2 to 1.5 bar.\nHold reset for 3s. #Boiler #maintenance\n'
+  );
+  assert.equal(doc.dirty, true);
+  assert.equal(doc.source, 'local');
+  assert.equal(doc.mtimeMs, mtimeMs);
+
+  // Root file with no extension defaults format to .txt and folder to '/'
+  const rootDoc = parsePlainNote('Scratchpad', 'Quick reminder', mtimeMs);
+  assert.equal(rootDoc.folder, '/');
+  assert.equal(rootDoc.title, 'Scratchpad');
+  assert.equal(rootDoc.format, '.txt');
+  assert.equal(rootDoc.summary, 'Quick reminder');
 });
 
 test('renderIndexMarkdown outputs exact header, deterministic sort, and pipe escaping', () => {
   const indexMd = renderIndexMarkdown([
     {
-      relPath: 'Travel/Zebra.md',
+      relPath: 'Travel/Zebra.txt',
       folder: 'Travel',
       title: 'Zebra | Trip',
       tags: ['travel', 'rail'],
-      format: '.md',
+      format: '.txt',
       updated: '2026-12-20',
       summary: 'Line 1\nLine 2\x07',
     },
     {
-      relPath: 'README.md',
+      relPath: 'README.txt',
       folder: '/',
-      title: 'Reference Vault Guide',
+      title: 'README',
       tags: ['guide'],
-      format: '.md',
+      format: '.txt',
       updated: '2026-12-29',
       summary: 'Root guide',
     },
     {
-      relPath: 'Home/Boiler.md',
+      relPath: 'Home/Boiler.txt',
       folder: 'Home',
       title: 'Boiler Notes',
       tags: [],
-      format: '.md',
+      format: '.txt',
       updated: '2026-12-21',
       summary: '',
     },
@@ -259,16 +222,21 @@ test('renderIndexMarkdown outputs exact header, deterministic sort, and pipe esc
 
   const lines = indexMd.split('\n');
   assert.ok(lines.includes('| Title | Folder | Tags | Format | Updated | Summary |'));
-  const dataRows = lines.filter((l) => l.startsWith('| ') && !l.startsWith('| Title ') && !l.startsWith('| :---'));
+  const dataRows = lines.filter(
+    (l) => l.startsWith('| ') && !l.startsWith('| Title ') && !l.startsWith('| :---')
+  );
   assert.equal(dataRows.length, 3);
   // Root '/' first, then Home, then Travel
-  assert.match(dataRows[0], /^\| Reference Vault Guide \| \/ \| #guide \| \.md \|/);
-  assert.match(dataRows[1], /^\| Boiler Notes \| Home \| — \| \.md \| 2026-12-21 \| — \|$/);
-  assert.match(dataRows[2], /^\| Zebra \\\| Trip \| Travel \| #travel #rail \| \.md \| 2026-12-20 \| Line 1 Line 2 \|$/);
+  assert.match(dataRows[0], /^\| README \| \/ \| #guide \| \.txt \|/);
+  assert.match(dataRows[1], /^\| Boiler Notes \| Home \| — \| \.txt \| 2026-12-21 \| — \|$/);
+  assert.match(
+    dataRows[2],
+    /^\| Zebra \\\| Trip \| Travel \| #travel #rail \| \.txt \| 2026-12-20 \| Line 1 Line 2 \|$/
+  );
 });
 
 // ---------------------------------------------------------------------------
-// 2. Privacy scanner parity & redaction
+// 2. Privacy scanner parity & redaction + headerless .txt starter notes
 // ---------------------------------------------------------------------------
 
 test('scanSensitive detects all sensitive categories and never leaks raw secrets', () => {
@@ -336,7 +304,7 @@ test('scanSensitive detects all sensitive categories and never leaks raw secrets
   }
 });
 
-test('starter notes pass privacy scanner with zero false positives', async () => {
+test('starter notes are headerless .txt with inline #tags and zero privacy false positives', async () => {
   _resetInMemoryStorageForTests();
   const seeded = await seedStarterVaultIfEmpty();
   assert.equal(seeded, true);
@@ -344,9 +312,27 @@ test('starter notes pass privacy scanner with zero false positives', async () =>
 
   const docs = await getAllDocuments();
   assert.equal(docs.length, 4);
+
+  const paths = new Set(docs.map((d) => d.relPath));
+  assert.deepEqual(
+    paths,
+    new Set([
+      'README.txt',
+      'Home/Boiler Manual Notes.txt',
+      'Travel/Eurostar Packing Checklist.txt',
+      'Taxes/HMRC Key Dates.txt',
+    ])
+  );
+
   for (const doc of docs) {
-    const md = serializeMarkdown(doc, doc.body);
-    const findings = scanSensitive(md, doc.relPath);
+    assert.equal(doc.format, '.txt');
+    assert.ok(doc.tags.length > 0, `Expected inline #tags in ${doc.relPath}`);
+    assert.equal(doc.body.includes('---'), false, `Unexpected YAML separator in ${doc.relPath}`);
+    assert.doesNotMatch(doc.body, /^#{1,6}\s/m, `Unexpected Markdown heading in ${doc.relPath}`);
+    assert.equal(doc.body.includes('`'), false, `Unexpected backtick in ${doc.relPath}`);
+    assert.equal(doc.body.includes('**'), false, `Unexpected bold markdown in ${doc.relPath}`);
+
+    const findings = scanSensitive(doc.body, doc.relPath);
     assert.deepEqual(findings, [], `Starter doc ${doc.relPath} triggered unexpected findings`);
   }
 });
@@ -371,21 +357,21 @@ test('normalizeQueryTerms handles phrases, hyphens, diacritics, and unmatched qu
 test('searchDocuments ranks title/tag matches higher, supports phrases, PDF text, and root "/" filter', () => {
   const docs = [
     {
-      relPath: 'README.md',
+      relPath: 'README.txt',
       folder: '/',
-      title: 'Reference Vault Guide',
+      title: 'README',
       tags: ['guide'],
       summary: 'Overview of your notes and boiler tips.',
       body: 'General guide mentioning boiler once.',
       pdfText: '',
     },
     {
-      relPath: 'Home/Boiler Manual Notes.md',
+      relPath: 'Home/Boiler Manual Notes.txt',
       folder: 'Home',
       title: 'Boiler Manual Notes',
       tags: ['home', 'boiler'],
       summary: 'Reset steps for hot water.',
-      body: 'Keep the hot water pressure at 1.5 bar. Follow self-assessment maintenance.',
+      body: 'Keep the hot water pressure at 1.5 bar. Follow self-assessment maintenance. #home #boiler',
       pdfText: '',
     },
     {
@@ -398,12 +384,12 @@ test('searchDocuments ranks title/tag matches higher, supports phrases, PDF text
       pdfText: 'Bleed valve key size 5mm for upstairs bedroom radiator.',
     },
     {
-      relPath: 'Travel/Eurostar.md',
+      relPath: 'Travel/Eurostar.txt',
       folder: 'Travel',
-      title: 'Eurostar Checklist',
+      title: 'Eurostar',
       tags: ['travel'],
       summary: 'St Pancras departure notes.',
-      body: 'Arrive early at St Pancras.',
+      body: 'Arrive early at St Pancras. #travel',
       pdfText: '',
     },
   ];
@@ -411,13 +397,13 @@ test('searchDocuments ranks title/tag matches higher, supports phrases, PDF text
   // Title + tag match outranks body/summary match
   const boilerHits = searchDocuments(docs, 'boiler');
   assert.equal(boilerHits.length, 2);
-  assert.equal(boilerHits[0].doc.relPath, 'Home/Boiler Manual Notes.md');
+  assert.equal(boilerHits[0].doc.relPath, 'Home/Boiler Manual Notes.txt');
   assert.ok(boilerHits[0].score > boilerHits[1].score);
 
   // Quoted phrase & hyphenated query
   const phraseHits = searchDocuments(docs, '"hot water" self-assessment');
   assert.equal(phraseHits.length, 1);
-  assert.equal(phraseHits[0].doc.relPath, 'Home/Boiler Manual Notes.md');
+  assert.equal(phraseHits[0].doc.relPath, 'Home/Boiler Manual Notes.txt');
 
   // PDF text search
   const pdfHits = searchDocuments(docs, 'bleed valve 5mm');
@@ -428,24 +414,24 @@ test('searchDocuments ranks title/tag matches higher, supports phrases, PDF text
   // Root folder '/' filter MUST preserve exact root match
   const rootOnly = searchDocuments(docs, '', { folder: '/' });
   assert.equal(rootOnly.length, 1);
-  assert.equal(rootOnly[0].doc.relPath, 'README.md');
+  assert.equal(rootOnly[0].doc.relPath, 'README.txt');
 
   // Empty query deterministic ordering: root '/' first, then folder A-Z, then title A-Z
   const allSorted = searchDocuments(docs, '');
   assert.deepEqual(
     allSorted.map((h) => h.doc.relPath),
     [
-      'README.md',
-      'Home/Boiler Manual Notes.md',
+      'README.txt',
+      'Home/Boiler Manual Notes.txt',
       'Home/Radiator Manual.pdf',
-      'Travel/Eurostar.md',
+      'Travel/Eurostar.txt',
     ]
   );
 
   // Tag filter
   const tagFiltered = searchDocuments(docs, '', { tag: '#boiler' });
   assert.equal(tagFiltered.length, 1);
-  assert.equal(tagFiltered[0].doc.relPath, 'Home/Boiler Manual Notes.md');
+  assert.equal(tagFiltered[0].doc.relPath, 'Home/Boiler Manual Notes.txt');
 });
 
 // ---------------------------------------------------------------------------
@@ -479,10 +465,10 @@ test('extractPdfTextFromBuffer extracts uncompressed and FlateDecode PDFs and ne
 });
 
 // ---------------------------------------------------------------------------
-// 5. Storage settings allowlist & backup roundtrip
+// 5. Storage settings allowlist, default .txt format, & backup roundtrip
 // ---------------------------------------------------------------------------
 
-test('storage settings never persist OAuth tokens and backup roundtrips docs + blobs', async () => {
+test('storage defaults format to .txt, never persists OAuth tokens, and roundtrips backups', async () => {
   _resetInMemoryStorageForTests();
 
   const saved = saveSettings({
@@ -497,6 +483,13 @@ test('storage settings never persist OAuth tokens and backup roundtrips docs + b
   assert.equal('accessToken' in saved, false);
   assert.equal('token' in loadSettings(), false);
 
+  const plainDoc = await putDocument({
+    relPath: 'Home/Paint Codes.txt',
+    body: 'Living room matte white #home #paint',
+  });
+  assert.equal(plainDoc.format, '.txt');
+  assert.equal(plainDoc.title, 'Paint Codes');
+
   await putDocument({
     relPath: 'Home/Warranty.pdf',
     folder: 'Home',
@@ -510,18 +503,22 @@ test('storage settings never persist OAuth tokens and backup roundtrips docs + b
     size: 16,
     source: 'local',
   });
-  await putBlob('Home/Warranty.pdf', new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'application/pdf' }));
+  await putBlob(
+    'Home/Warranty.pdf',
+    new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'application/pdf' })
+  );
 
   const backupJson = await exportVaultBackup();
   assert.equal(backupJson.includes('SHOULD_NEVER_BE_STORED'), false);
 
+  await deleteDocument('Home/Paint Codes.txt');
   await deleteDocument('Home/Warranty.pdf');
   await deleteBlob('Home/Warranty.pdf');
   assert.equal(await getDocument('Home/Warranty.pdf'), null);
   assert.equal(await getBlob('Home/Warranty.pdf'), null);
 
   const restored = await importVaultBackup(backupJson);
-  assert.equal(restored.importedDocuments, 1);
+  assert.equal(restored.importedDocuments, 2);
   assert.equal(restored.importedBlobs, 1);
 
   const doc = await getDocument('Home/Warranty.pdf');
@@ -532,10 +529,10 @@ test('storage settings never persist OAuth tokens and backup roundtrips docs + b
 });
 
 // ---------------------------------------------------------------------------
-// 6. Google Drive incremental sync (pull, unchanged skip, export, push, privacy block)
+// 6. Google Drive incremental .txt sync (pull, text/plain export & upload, skip, privacy gate)
 // ---------------------------------------------------------------------------
 
-test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push, and privacy blocking', async () => {
+test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export, text/plain push, and privacy blocking', async () => {
   _resetInMemoryStorageForTests();
   await disconnectGoogleDrive();
   assert.equal(isDriveConnected(), false);
@@ -544,6 +541,10 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
   const samplePdfBuf = buildMinimalPdfBuffer(
     'BT /F1 12 Tf 72 720 Td (Invoice 2026 Plumber Visit) Tj ET'
   );
+
+  const readmeContent = 'Welcome from Drive plain text vault.\n\n#guide #drive\n';
+  const legacyMdContent = 'Legacy markdown note still readable.\n#archive #legacy\n';
+  const gdocContent = 'Exported cleanly as plain text.\n#home #legacy-doc\n';
 
   // Mock Google Drive API state
   const driveState = {
@@ -557,10 +558,10 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
       'folder-root': [
         {
           id: 'file-readme',
-          name: 'README.md',
-          mimeType: 'text/markdown',
+          name: 'README.txt',
+          mimeType: 'text/plain',
           modifiedTime: '2026-12-28T10:00:00.000Z',
-          size: '92',
+          size: String(new TextEncoder().encode(readmeContent).byteLength),
         },
         {
           id: 'file-index-1',
@@ -586,9 +587,16 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
       'folder-home': [
         {
           id: 'file-gdoc',
-          name: 'Legacy Notes.md',
+          name: 'Legacy Notes',
           mimeType: 'application/vnd.google-apps.document',
           modifiedTime: '2026-12-28T11:00:00.000Z',
+        },
+        {
+          id: 'file-legacy-md',
+          name: 'Old Guide.md',
+          mimeType: 'text/markdown',
+          modifiedTime: '2026-12-28T11:30:00.000Z',
+          size: String(new TextEncoder().encode(legacyMdContent).byteLength),
         },
         {
           id: 'file-pdf',
@@ -600,13 +608,19 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
       ],
     },
     fileContents: {
-      'file-readme':
-        '---\ntitle: Drive README\ntags: [guide]\nupdated: 2026-12-28\n---\n\nWelcome from Drive.\n',
-      'file-gdoc': '# Legacy Google Doc\n\nExported cleanly as Markdown.\n',
+      'file-readme': readmeContent,
+      'file-gdoc': gdocContent,
+      'file-legacy-md': legacyMdContent,
     },
   };
 
-  function makeResponse({ ok = true, status = 200, jsonData = null, textData = '', binaryData = null }) {
+  function makeResponse({
+    ok = true,
+    status = 200,
+    jsonData = null,
+    textData = '',
+    binaryData = null,
+  }) {
     return {
       ok,
       status,
@@ -658,9 +672,9 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
       });
     }
 
-    // Export legacy Google Doc as Markdown
+    // Export legacy Google Doc as text/plain
     if (method === 'GET' && u.pathname.endsWith('/export')) {
-      assert.equal(u.searchParams.get('mimeType'), 'text/markdown');
+      assert.equal(u.searchParams.get('mimeType'), 'text/plain');
       const fileId = u.pathname.split('/')[4];
       driveState.downloads.push(`export:${fileId}`);
       return makeResponse({ textData: driveState.fileContents[fileId] || '' });
@@ -690,9 +704,7 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
       u.pathname.startsWith('/upload/drive/v3/files')
     ) {
       const id =
-        method === 'PATCH'
-          ? u.pathname.split('/')[5]
-          : `file-uploaded-${++nextId}`;
+        method === 'PATCH' ? u.pathname.split('/')[5] : `file-uploaded-${++nextId}`;
       driveState.uploads.push({
         method,
         id,
@@ -703,7 +715,9 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
         jsonData: {
           id,
           modifiedTime: '2026-12-29T09:00:00.000Z',
-          size: String(typeof options.body === 'string' ? options.body.length : options.body.byteLength),
+          size: String(
+            typeof options.body === 'string' ? options.body.length : options.body.byteLength
+          ),
         },
       });
     }
@@ -720,17 +734,29 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
   });
 
   assert.equal(res1.folderId, 'folder-root');
-  assert.equal(res1.pulled, 3); // README.md, Legacy Notes.md (exported), Plumber Invoice.pdf
+  assert.equal(res1.pulled, 4); // README.txt, Legacy Notes.txt (exported), Old Guide.md, Plumber Invoice.pdf
   assert.equal(res1.skipped, 0);
   assert.equal(res1.indexSynced, true);
 
-  const pulledReadme = await getDocument('README.md');
-  assert.equal(pulledReadme.title, 'Drive README');
+  const pulledReadme = await getDocument('README.txt');
+  assert.equal(pulledReadme.title, 'README');
+  assert.equal(pulledReadme.format, '.txt');
+  assert.equal(pulledReadme.updated, '2026-12-28');
+  assert.deepEqual(pulledReadme.tags, ['guide', 'drive']);
   assert.equal(pulledReadme.source, 'drive');
 
-  const pulledGdoc = await getDocument('Home/Legacy Notes.md');
-  assert.equal(pulledGdoc.title, 'Legacy Google Doc');
-  assert.match(pulledGdoc.body, /Exported cleanly as Markdown/);
+  // Legacy Google Doc without extension was normalized to .txt and exported as text/plain
+  const pulledGdoc = await getDocument('Home/Legacy Notes.txt');
+  assert.equal(pulledGdoc.title, 'Legacy Notes');
+  assert.equal(pulledGdoc.format, '.txt');
+  assert.deepEqual(pulledGdoc.tags, ['home', 'legacy-doc']);
+  assert.match(pulledGdoc.body, /Exported cleanly as plain text/);
+
+  // Legacy .md note parsed via parsePlainNote
+  const pulledMd = await getDocument('Home/Old Guide.md');
+  assert.equal(pulledMd.title, 'Old Guide');
+  assert.equal(pulledMd.format, '.md');
+  assert.deepEqual(pulledMd.tags, ['archive', 'legacy']);
 
   const pulledPdf = await getDocument('Home/Plumber Invoice.pdf');
   assert.equal(pulledPdf.format, '.pdf');
@@ -749,35 +775,34 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
     tokenOverride: 'test-token-123',
   });
   assert.equal(res2.pulled, 0);
-  assert.equal(res2.skipped, 3);
+  assert.equal(res2.skipped, 4);
   assert.equal(driveState.downloads.length, 0);
 
-  // --- Pass 3: Push clean dirty note (new subfolder) + block sensitive dirty note ---
+  // --- Pass 3: Push clean dirty .txt + legacy .md note + block sensitive dirty .txt note ---
+  await putDocument(
+    parsePlainNote(
+      'Travel/Train Times.txt',
+      'Depart 09:31 from St Pancras.\n\n#travel #eurostar\n',
+      Date.parse('2026-12-29T08:00:00.000Z'),
+      { dirty: true, source: 'local' }
+    )
+  );
+
+  // Also edit pulled legacy .md note to verify text/markdown MIME preservation
   await putDocument({
-    relPath: 'Travel/Train Times.md',
-    folder: 'Travel',
-    title: 'Train Times',
-    tags: ['travel'],
-    format: '.md',
-    updated: '2026-12-29',
-    summary: 'Eurostar morning train.',
-    body: '# Train Times\n\nDepart 09:31 from St Pancras.',
+    ...pulledMd,
+    body: 'Updated legacy markdown note.\n#archive\n',
     dirty: true,
-    source: 'local',
   });
 
-  await putDocument({
-    relPath: 'Personal IDs/Tax Secret.md',
-    folder: 'Personal IDs',
-    title: 'Tax Secret',
-    tags: ['taxes'],
-    format: '.md',
-    updated: '2026-12-29',
-    summary: 'Sensitive test note',
-    body: 'National Insurance: QQ123456C\npassword: MySecretValue123',
-    dirty: true,
-    source: 'local',
-  });
+  await putDocument(
+    parsePlainNote(
+      'Personal IDs/Tax Secret.txt',
+      'National Insurance: QQ123456C\npassword: MySecretValue123\n',
+      Date.parse('2026-12-29T08:00:00.000Z'),
+      { dirty: true, source: 'local' }
+    )
+  );
 
   driveState.uploads.length = 0;
   driveState.createdFolders.length = 0;
@@ -791,31 +816,42 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
     tokenOverride: 'test-token-123',
   });
 
-  assert.equal(res3.pushed, 1); // Only Travel/Train Times.md
+  assert.equal(res3.pushed, 2); // Travel/Train Times.txt + Home/Old Guide.md
   assert.equal(res3.blockedSensitive.length, 1);
-  assert.equal(res3.blockedSensitive[0].relPath, 'Personal IDs/Tax Secret.md');
+  assert.equal(res3.blockedSensitive[0].relPath, 'Personal IDs/Tax Secret.txt');
   assert.equal(driveState.createdFolders.length, 1);
   assert.equal(driveState.createdFolders[0].name, 'Travel');
 
-  // Verify uploaded note used raw text/markdown multipart/related (NOT Google Docs mime!)
-  const noteUpload = driveState.uploads.find((u) => String(u.body).includes('Train Times.md'));
-  assert.ok(noteUpload, 'Expected Train Times.md upload');
-  assert.match(noteUpload.contentType, /^multipart\/related; boundary=/);
-  assert.ok(String(noteUpload.body).includes('"mimeType":"text/markdown"'));
-  assert.equal(String(noteUpload.body).includes('google-apps.document'), false);
+  // Verify uploaded .txt note used genuine text/plain multipart/related with ZERO YAML frontmatter
+  const txtUpload = driveState.uploads.find((u) => String(u.body).includes('Train Times.txt'));
+  assert.ok(txtUpload, 'Expected Train Times.txt upload');
+  assert.match(txtUpload.contentType, /^multipart\/related; boundary=/);
+  assert.ok(String(txtUpload.body).includes('"mimeType":"text/plain"'));
+  assert.ok(String(txtUpload.body).includes('Content-Type: text/plain; charset=UTF-8'));
+  assert.equal(String(txtUpload.body).includes('google-apps.document'), false);
+  assert.equal(String(txtUpload.body).includes('---\n'), false);
 
-  // Clean note is no longer dirty; blocked note stays dirty
-  assert.equal((await getDocument('Travel/Train Times.md')).dirty, false);
-  assert.equal((await getDocument('Personal IDs/Tax Secret.md')).dirty, true);
+  // Verify edited legacy .md note preserved text/markdown MIME
+  const mdUpload = driveState.uploads.find((u) => String(u.body).includes('Old Guide.md'));
+  assert.ok(mdUpload, 'Expected Old Guide.md upload');
+  assert.equal(mdUpload.method, 'PATCH');
+  assert.ok(String(mdUpload.body).includes('"mimeType":"text/markdown"'));
+
+  // Clean notes are no longer dirty; blocked note stays dirty
+  assert.equal((await getDocument('Travel/Train Times.txt')).dirty, false);
+  assert.equal((await getDocument('Home/Old Guide.md')).dirty, false);
+  assert.equal((await getDocument('Personal IDs/Tax Secret.txt')).dirty, true);
 
   // Verify _index.md was also pushed as raw text/markdown with PATCH to existing indexId
   const indexUpload = driveState.uploads.find((u) => String(u.body).includes('_index.md'));
   assert.ok(indexUpload, 'Expected _index.md upload');
   assert.equal(indexUpload.method, 'PATCH');
   assert.equal(indexUpload.id, 'file-index-1');
-  assert.ok(String(indexUpload.body).includes('| Title | Folder | Tags | Format | Updated | Summary |'));
+  assert.ok(
+    String(indexUpload.body).includes('| Title | Folder | Tags | Format | Updated | Summary |')
+  );
 
-  // --- Pass 4: Explicit allowSensitive: true uploads the blocked note ---
+  // --- Pass 4: Explicit allowSensitive: true uploads the blocked note as text/plain ---
   driveState.uploads.length = 0;
   const res4 = await syncWithGoogleDrive({
     folderName: 'Reference Vault',
@@ -827,5 +863,10 @@ test('syncWithGoogleDrive performs incremental pull, Google Doc export, raw push
   });
   assert.equal(res4.pushed, 1);
   assert.equal(res4.blockedSensitive.length, 0);
-  assert.equal((await getDocument('Personal IDs/Tax Secret.md')).dirty, false);
+  assert.equal((await getDocument('Personal IDs/Tax Secret.txt')).dirty, false);
+  const sensitiveUpload = driveState.uploads.find((u) =>
+    String(u.body).includes('Tax Secret.txt')
+  );
+  assert.ok(sensitiveUpload);
+  assert.ok(String(sensitiveUpload.body).includes('"mimeType":"text/plain"'));
 });

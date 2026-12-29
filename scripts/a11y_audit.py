@@ -2,11 +2,11 @@
 """Automated accessibility & screen-reader handoff audit for Reference Vault Web UI.
 
 Spins up `refvault.webui.create_server` on an ephemeral `127.0.0.1:0` port against
-a temporary populated vault (Markdown notes across folders + generated sample PDF
-+ tags) and validates:
+a temporary populated vault (headerless `.txt` notes with inline `#tags`, a legacy
+`.md` note, and a generated sample PDF) and validates:
   - axe-core WCAG 2.0 / 2.1 / 2.2 Level A, AA, and best-practice tags
   - Mobile (390x844, has_touch=True) and Desktop (1280x800) in Light & Dark modes
-  - Key UI states: initial load, active search, Markdown reader, Markdown editor,
+  - Key UI states: initial load, active search, plain-text reader, plain-text editor,
     PDF viewer, and open "New Note" <dialog> modal
   - Mobile touch target size (>=48x48px) and zero overlap between visible controls
   - 320px reflow (WCAG 1.4.10) with zero horizontal overflow across views
@@ -85,51 +85,37 @@ def _build_sample_pdf(text: str, title: str | None = None) -> bytes:
 
 
 def _create_populated_temp_vault(root: Path) -> tuple[Path, Path]:
-    """Create and index a sample vault with Markdown notes, folders, tags, and a PDF."""
+    """Create and index a sample vault with plain .txt notes, inline #tags, a legacy .md, and a PDF."""
     from refvault.indexer import index_vault, init_vault
 
     vault_dir = root / "Reference Vault"
     db_path = root / "state" / "index.db"
     init_vault(vault_dir, db_path, write_config=False)
 
-    (vault_dir / "Home" / "Boiler Manual Notes.md").write_text(
-        "---\n"
-        "title: Boiler Manual Notes\n"
-        "tags: [home, boiler, maintenance]\n"
-        "updated: 2026-12-29\n"
-        "summary: Service interval, reset steps, and engineer contact.\n"
-        "---\n\n"
-        "# Boiler Manual Notes\n\n"
-        "Annual inspection every October. Hold the **reset dial** for 5 seconds if pressure drops.\n\n"
-        "- Target pressure: `1.5 bar`\n"
-        "- Emergency contact: Local Heating Co.\n",
+    (vault_dir / "Home" / "Boiler Manual Notes.txt").write_text(
+        "Service interval, reset steps, and engineer contact.\n\n"
+        "Annual inspection every October. Hold the reset dial for 5 seconds if pressure drops.\n\n"
+        "- Target pressure: 1.5 bar\n"
+        "- Emergency contact: Local Heating Co.\n\n"
+        "#home #boiler #maintenance\n",
         encoding="utf-8",
     )
 
-    (vault_dir / "Travel" / "Eurostar Packing Checklist.md").write_text(
-        "---\n"
-        "title: Eurostar Packing Checklist\n"
-        "tags: [travel, rail]\n"
-        "updated: 2026-12-28\n"
-        "summary: Essentials for St Pancras to Paris trips.\n"
-        "---\n\n"
-        "# Eurostar Packing Checklist\n\n"
-        "Remember UK-to-EU plug adapter, boarding pass, and refillable water bottle.\n",
+    (vault_dir / "Travel" / "Eurostar Packing Checklist.txt").write_text(
+        "Essentials for St Pancras to Paris trips.\n\n"
+        "Remember UK-to-EU plug adapter, boarding pass, and refillable water bottle.\n\n"
+        "#travel #rail\n",
         encoding="utf-8",
     )
 
-    (vault_dir / "Taxes" / "HMRC Key Dates.md").write_text(
-        "---\n"
-        "title: HMRC Key Dates\n"
-        "tags: [taxes, hmrc]\n"
-        "updated: 2026-12-20\n"
-        "summary: Filing reminders for UK self assessment.\n"
-        "---\n\n"
-        "# HMRC Key Dates\n\n"
-        "Keep P60 and dividend vouchers together before 31 January.\n",
+    (vault_dir / "Taxes" / "HMRC Key Dates.txt").write_text(
+        "Filing reminders for UK self assessment.\n\n"
+        "Keep P60 and dividend vouchers together before 31 January.\n\n"
+        "#taxes #hmrc\n",
         encoding="utf-8",
     )
 
+    # Keep one legacy .md note in the audit vault to verify mixed-vault accessibility
     (vault_dir / "Personal IDs" / "Library Card.md").write_text(
         "---\n"
         "title: Local Library Card\n"
@@ -137,7 +123,6 @@ def _create_populated_temp_vault(root: Path) -> tuple[Path, Path]:
         "updated: 2026-12-15\n"
         "summary: Borough library card renewal notes.\n"
         "---\n\n"
-        "# Local Library Card\n\n"
         "Online catalog login uses email and PIN.\n",
         encoding="utf-8",
     )
@@ -399,20 +384,20 @@ def _audit_all_states(
     else:
         extra_issues.append((f"{prefix}:search-active", "Could not find search input"))
 
-    # State 3: Markdown reader view
+    # State 3: Plain-text reader view
     if _open_doc(page, "Boiler Manual Notes"):
-        run_axe(page, axe_source, f"{prefix}:markdown-reader", violations, incomplete)
-        _maybe_check_targets("markdown-reader")
+        run_axe(page, axe_source, f"{prefix}:text-reader", violations, incomplete)
+        _maybe_check_targets("text-reader")
     else:
-        extra_issues.append((f"{prefix}:markdown-reader", "Could not open 'Boiler Manual Notes'"))
+        extra_issues.append((f"{prefix}:text-reader", "Could not open 'Boiler Manual Notes'"))
 
-    # State 4: Markdown editor mode
+    # State 4: Plain-text editor mode
     if _enter_edit_mode(page):
-        run_axe(page, axe_source, f"{prefix}:markdown-editor", violations, incomplete)
-        _maybe_check_targets("markdown-editor")
+        run_axe(page, axe_source, f"{prefix}:text-editor", violations, incomplete)
+        _maybe_check_targets("text-editor")
         _exit_edit_mode(page)
     else:
-        extra_issues.append((f"{prefix}:markdown-editor", "Could not enter Markdown editor mode"))
+        extra_issues.append((f"{prefix}:text-editor", "Could not enter plain-text editor mode"))
 
     # State 5: PDF viewer view
     _run_search(page, "")
@@ -589,9 +574,9 @@ def main() -> None:
                 if _run_search(page, "boiler"):
                     _check_reflow("search-active")
                 if _open_doc(page, "Boiler Manual Notes"):
-                    _check_reflow("markdown-reader")
+                    _check_reflow("text-reader")
                 if _enter_edit_mode(page):
-                    _check_reflow("markdown-editor")
+                    _check_reflow("text-editor")
                     _exit_edit_mode(page)
                 _run_search(page, "")
                 if _open_doc(page, "Worcester Bosch Warranty") or _open_doc(page, "Boiler Warranty"):

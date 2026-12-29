@@ -1,4 +1,4 @@
-"""Unit tests for Reference Vault Phase 4 (local-only accessible Web UI server)."""
+"""Unit tests for Reference Vault Phase 4 (local-only accessible plain-text Web UI server)."""
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from refvault.indexer import INDEX_FILENAME, index_vault, init_vault
+from refvault.indexer import INDEX_FILENAME, README_FILENAME, index_vault, init_vault
 from refvault.webui import (
     CSP_HEADER,
+    STATIC_DIR,
     _is_valid_loopback_host_header,
     _safe_vault_path,
     create_server,
-    render_markdown_safe,
     sanitize_fts_query,
 )
 
@@ -87,33 +87,11 @@ class TestWebUIHelpers(unittest.TestCase):
         self.assertFalse(_is_valid_loopback_host_header("127.0.0.1@evil.com"))
         self.assertFalse(_is_valid_loopback_host_header("0.0.0.0:8765"))
 
-    def test_render_markdown_safe_escapes_xss_and_blocks_bad_links(self) -> None:
-        md = (
-            "# Boiler Guide\n\n"
-            "Unsafe tag: <script>alert('xss')</script> and <img src=x onerror=alert(1)>\n\n"
-            "- [Bad JS](javascript:alert(1))\n"
-            "- [Bad Mixed Case](JaVaScRiPt:alert(2))\n"
-            "- [Bad Data](data:text/html,<script>alert(3)</script>)\n"
-            "- [Good External](https://example.com/docs)\n"
-            "- [Good Relative](Boiler Manual.pdf)\n\n"
-            "> Quoted **bold** and *italic* and `<b>code</b>`\n\n"
-            "---\n\n"
-            "```bash\necho '<script>nope</script>'\n```\n"
-        )
-        rendered = render_markdown_safe(md)
-        self.assertIn("<h1>Boiler Guide</h1>", rendered)
-        self.assertNotIn("<script>", rendered)
-        self.assertNotIn("<img ", rendered)
-        self.assertNotIn("javascript:", rendered.lower())
-        self.assertNotIn("data:text/html", rendered.lower())
-        self.assertIn("&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;", rendered)
-        self.assertIn('href="https://example.com/docs"', rendered)
-        self.assertIn('data-vault-link="Boiler Manual.pdf"', rendered)
-        self.assertIn("<strong>bold</strong>", rendered)
-        self.assertIn("<em>italic</em>", rendered)
-        self.assertIn("<code>&lt;b&gt;code&lt;/b&gt;</code>", rendered)
-        self.assertIn("<hr>", rendered)
-        self.assertIn("<pre ", rendered)
+    def test_static_app_js_has_zero_innerhtml_sinks(self) -> None:
+        app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", app_js)
+        self.assertNotIn("outerHTML", app_js)
+        self.assertNotIn("document.write", app_js)
 
     def test_sanitize_fts_query_handles_punctuation_and_reserved_words(self) -> None:
         self.assertEqual(sanitize_fts_query(""), "")
@@ -135,17 +113,24 @@ class TestWebUIServer(unittest.TestCase):
 
         init_vault(self.vault_dir, self.db_path, write_config=False)
 
-        (self.vault_dir / "Home" / "Boiler Manual Notes.md").write_text(
+        # Pure headerless .txt note with inline #tags and literal script-like text
+        (self.vault_dir / "Home" / "Boiler Manual Notes.txt").write_text(
+            "Service interval and reset steps.\n\n"
+            "Press the reset button for 3 seconds. Adapter: UK-to-EU.\n"
+            "<script>window.__pwned = true;</script>\n\n"
+            "#home #boiler #maintenance\n",
+            encoding="utf-8",
+        )
+
+        # Legacy .md note to verify backward-compatible read & edit support
+        (self.vault_dir / "Taxes" / "Legacy Tax Note.md").write_text(
             "---\n"
-            "title: Boiler Manual Notes\n"
-            "tags: [home, boiler, maintenance]\n"
-            "updated: 2026-12-29\n"
-            "summary: Service interval and reset steps.\n"
+            "title: Legacy Tax Note\n"
+            "tags: [taxes, legacy]\n"
+            "updated: 2026-12-20\n"
+            "summary: Legacy Markdown filing note.\n"
             "---\n\n"
-            "# Boiler Reset\n\n"
-            "Press the reset button for 3 seconds. Adapter: UK-to-EU.\n\n"
-            "<script>window.__pwned = true;</script>\n"
-            "[Bad link](javascript:alert(1))\n",
+            "Keep P60 records for 5 years.\n",
             encoding="utf-8",
         )
 
@@ -156,10 +141,10 @@ class TestWebUIServer(unittest.TestCase):
         (self.vault_dir / "Home" / "Boiler Warranty.pdf").write_bytes(self.pdf_bytes)
 
         # Hidden file that must never be served
-        (self.vault_dir / ".secret.md").write_text("hidden secret", encoding="utf-8")
+        (self.vault_dir / ".secret.txt").write_text("hidden secret", encoding="utf-8")
 
         # Symlink escaping vault that must be blocked
-        os.symlink(self.outside_file, self.vault_dir / "Home" / "escape-link.md")
+        os.symlink(self.outside_file, self.vault_dir / "Home" / "escape-link.txt")
 
         index_vault(self.vault_dir, self.db_path)
 
@@ -239,6 +224,7 @@ class TestWebUIServer(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertIn(expected_ct, headers.get("content-type", ""))
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(headers.get("x-frame-options"), "SAMEORIGIN")
                 self.assertEqual(headers.get("referrer-policy"), "no-referrer")
                 self.assertEqual(headers.get("content-security-policy"), CSP_HEADER)
                 self.assertGreater(len(body), 50)
@@ -249,16 +235,16 @@ class TestWebUIServer(unittest.TestCase):
         with self.assertRaises(ValueError):
             _safe_vault_path(self.vault_dir, "/etc/passwd")
         with self.assertRaises(ValueError):
-            _safe_vault_path(self.vault_dir, ".secret.md")
+            _safe_vault_path(self.vault_dir, ".secret.txt")
         with self.assertRaises(ValueError):
-            _safe_vault_path(self.vault_dir, "Home/escape-link.md")
+            _safe_vault_path(self.vault_dir, "Home/escape-link.txt")
 
         for bad_path in (
             "../outside-secret.txt",
             "Home/../../outside-secret.txt",
             "/etc/passwd",
-            ".secret.md",
-            "Home/escape-link.md",
+            ".secret.txt",
+            "Home/escape-link.txt",
         ):
             with self.subTest(bad_path=bad_path):
                 status, _, _ = self._request("GET", f"/api/doc?path={quote(bad_path)}")
@@ -277,7 +263,8 @@ class TestWebUIServer(unittest.TestCase):
         self.assertEqual(payload["vault_name"], "Reference Vault")
         self.assertIn("Home", payload["folders"])
         self.assertIn("boiler", payload["tags"])
-        self.assertGreaterEqual(payload["total_documents"], 3)
+        self.assertIn("legacy", payload["tags"])
+        self.assertGreaterEqual(payload["total_documents"], 4)
         self.assertEqual(len(payload["csrf_token"]), 48)
 
     def test_api_search_normal_empty_and_punctuation_queries(self) -> None:
@@ -286,19 +273,19 @@ class TestWebUIServer(unittest.TestCase):
         self.assertEqual(status, 200)
         res = json.loads(data)
         self.assertEqual(res["count"], 1)
-        self.assertEqual(res["results"][0]["rel_path"], "Home/Boiler Manual Notes.md")
+        self.assertEqual(res["results"][0]["rel_path"], "Home/Boiler Manual Notes.txt")
 
         # Root folder filter (`/`) works
         status, _, data = self._request("GET", "/api/search?folder=/")
         self.assertEqual(status, 200)
         root_paths = [r["rel_path"] for r in json.loads(data)["results"]]
-        self.assertIn("README.md", root_paths)
+        self.assertIn(README_FILENAME, root_paths)
 
-        # Standard FTS5 query matches both Markdown and PDF text
+        # Standard FTS5 query matches both .txt and PDF text
         status, _, data = self._request("GET", "/api/search?q=Boiler")
         self.assertEqual(status, 200)
         paths = [r["rel_path"] for r in json.loads(data)["results"]]
-        self.assertIn("Home/Boiler Manual Notes.md", paths)
+        self.assertIn("Home/Boiler Manual Notes.txt", paths)
         self.assertIn("Home/Boiler Warranty.pdf", paths)
 
         # Adversarial punctuation / FTS5 syntax queries must NEVER 500
@@ -319,23 +306,33 @@ class TestWebUIServer(unittest.TestCase):
         # Hyphenated query actually finds the note
         st, _, body = self._request("GET", f"/api/search?q={quote('UK-to-EU')}")
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(body)["results"][0]["rel_path"], "Home/Boiler Manual Notes.md")
+        self.assertEqual(json.loads(body)["results"][0]["rel_path"], "Home/Boiler Manual Notes.txt")
 
-    def test_api_doc_escapes_xss_and_returns_pdf_url(self) -> None:
+    def test_api_doc_returns_raw_plain_text_no_html_and_supports_legacy_md_and_pdf(self) -> None:
         status, _, data = self._request(
             "GET",
-            f"/api/doc?path={quote('Home/Boiler Manual Notes.md')}",
+            f"/api/doc?path={quote('Home/Boiler Manual Notes.txt')}",
         )
         self.assertEqual(status, 200)
         doc = json.loads(data)
-        self.assertEqual(doc["kind"], "markdown")
+        self.assertEqual(doc["kind"], "text")
         self.assertTrue(doc["editable"])
-        self.assertIn("Boiler Manual Notes", doc["title"])
-        self.assertNotIn("<script>", doc["html"])
-        self.assertIn("&lt;script&gt;", doc["html"])
-        self.assertNotIn("javascript:", doc["html"].lower())
-        # Headings inside reader start at <h3> to preserve single <h1> and valid hierarchy
-        self.assertIn("<h3>Boiler Reset</h3>", doc["html"])
+        self.assertEqual(doc["title"], "Boiler Manual Notes")
+        self.assertNotIn("html", doc)
+        self.assertIn("Press the reset button for 3 seconds.", doc["content"])
+        self.assertIn("#home #boiler #maintenance", doc["content"])
+
+        # Legacy .md file is also returned as plain text and editable
+        md_status, _, md_data = self._request(
+            "GET",
+            f"/api/doc?path={quote('Taxes/Legacy Tax Note.md')}",
+        )
+        self.assertEqual(md_status, 200)
+        md_doc = json.loads(md_data)
+        self.assertEqual(md_doc["kind"], "text")
+        self.assertTrue(md_doc["editable"])
+        self.assertNotIn("html", md_doc)
+        self.assertIn("Keep P60 records for 5 years.", md_doc["content"])
 
         pdf_status, _, pdf_data = self._request(
             "GET",
@@ -358,12 +355,12 @@ class TestWebUIServer(unittest.TestCase):
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
         self.assertEqual(data, self.pdf_bytes)
 
-        # Reject Markdown via /api/file
-        md_status, _, _ = self._request(
+        # Reject plain text via /api/file
+        txt_status, _, _ = self._request(
             "GET",
-            f"/api/file?path={quote('Home/Boiler Manual Notes.md')}",
+            f"/api/file?path={quote('Home/Boiler Manual Notes.txt')}",
         )
-        self.assertEqual(md_status, 400)
+        self.assertEqual(txt_status, 400)
 
     def test_csrf_enforcement_on_post_endpoints(self) -> None:
         for endpoint in ("/api/save", "/api/reindex"):
@@ -380,18 +377,26 @@ class TestWebUIServer(unittest.TestCase):
                 )
                 self.assertEqual(st2, 403)
 
-    def test_api_save_and_reindex(self) -> None:
+    def test_api_save_txt_legacy_md_and_reindex(self) -> None:
         token = self._get_csrf_token()
         csrf_headers = {"X-RefVault-Token": token}
 
-        # Reject non-.md and _index.md
-        st_txt, _, _ = self._request(
+        # Reject non-text files, brand-new .md files, and _index.md
+        st_html, _, _ = self._request(
             "POST",
             "/api/save",
             headers=csrf_headers,
-            body={"path": "Home/not-md.txt", "content": "nope"},
+            body={"path": "Home/evil.html", "content": "<script>alert(1)</script>"},
         )
-        self.assertEqual(st_txt, 400)
+        self.assertEqual(st_html, 400)
+
+        st_new_md, _, _ = self._request(
+            "POST",
+            "/api/save",
+            headers=csrf_headers,
+            body={"path": "Home/Brand New.md", "content": "should use txt"},
+        )
+        self.assertEqual(st_new_md, 400)
 
         st_idx, _, _ = self._request(
             "POST",
@@ -401,34 +406,42 @@ class TestWebUIServer(unittest.TestCase):
         )
         self.assertEqual(st_idx, 400)
 
-        # Update an existing Markdown note
-        updated_md = (
-            "---\n"
-            "title: Boiler Manual Notes\n"
-            "tags: [home, boiler, service2026]\n"
-            "updated: 2026-12-29\n"
-            "summary: Updated summary with annual flush.\n"
-            "---\n\n"
-            "# Boiler Reset\n\n"
-            "New unique phrase: magnetic_filter_cleaned.\n"
+        # Update an existing .txt note
+        updated_txt = (
+            "Updated summary with annual flush.\n\n"
+            "New unique phrase: magnetic_filter_cleaned.\n\n"
+            "#home #boiler #service2026\n"
         )
         st_save, _, save_data = self._request(
             "POST",
             "/api/save",
             headers=csrf_headers,
-            body={"path": "Home/Boiler Manual Notes.md", "content": updated_md},
+            body={"path": "Home/Boiler Manual Notes.txt", "content": updated_txt},
         )
         self.assertEqual(st_save, 200)
         save_json = json.loads(save_data)
         self.assertTrue(save_json["ok"])
-        self.assertEqual(save_json["rel_path"], "Home/Boiler Manual Notes.md")
+        self.assertEqual(save_json["rel_path"], "Home/Boiler Manual Notes.txt")
 
         # Immediately searchable via FTS5
         st_find, _, find_data = self._request("GET", "/api/search?q=magnetic_filter_cleaned")
         self.assertEqual(st_find, 200)
         self.assertEqual(json.loads(find_data)["count"], 1)
 
-        # Create a brand-new note via structured dialog fields
+        # Editing an EXISTING legacy .md file is still allowed
+        st_legacy, _, legacy_data = self._request(
+            "POST",
+            "/api/save",
+            headers=csrf_headers,
+            body={
+                "path": "Taxes/Legacy Tax Note.md",
+                "content": "Updated legacy markdown content.\n#taxes #legacy\n",
+            },
+        )
+        self.assertEqual(st_legacy, 200)
+        self.assertEqual(json.loads(legacy_data)["rel_path"], "Taxes/Legacy Tax Note.md")
+
+        # Create a brand-new pure .txt note via simplified dialog fields (title, folder, body)
         st_new, _, new_data = self._request(
             "POST",
             "/api/save",
@@ -436,16 +449,18 @@ class TestWebUIServer(unittest.TestCase):
             body={
                 "title": "Travel Packing List",
                 "folder": "Travel",
-                "tags": "travel, checklist",
-                "summary": "Core carry-on essentials.",
-                "body": "- Passport\n- Universal charger\n",
+                "body": "Core carry-on essentials.\n- Universal charger\n#travel #checklist",
                 "create_only": True,
             },
         )
         self.assertEqual(st_new, 200)
         new_json = json.loads(new_data)
-        self.assertEqual(new_json["rel_path"], "Travel/Travel Packing List.md")
-        self.assertTrue((self.vault_dir / "Travel" / "Travel Packing List.md").is_file())
+        self.assertEqual(new_json["rel_path"], "Travel/Travel Packing List.txt")
+        created_path = self.vault_dir / "Travel" / "Travel Packing List.txt"
+        self.assertTrue(created_path.is_file())
+        created_text = created_path.read_text(encoding="utf-8")
+        self.assertFalse(created_text.startswith("---"))
+        self.assertIn("#travel #checklist", created_text)
 
         # Duplicate with create_only=True returns 409 Conflict
         st_dup, _, _ = self._request(
@@ -470,7 +485,7 @@ class TestWebUIServer(unittest.TestCase):
         self.assertEqual(st_re, 200)
         re_json = json.loads(re_data)
         self.assertTrue(re_json["ok"])
-        self.assertGreaterEqual(re_json["total"], 4)
+        self.assertGreaterEqual(re_json["total"], 5)
 
 
 if __name__ == "__main__":

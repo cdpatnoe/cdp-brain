@@ -16,9 +16,9 @@ from refvault.capture import (
     resolve_open_target,
     sanitize_filename,
 )
-from refvault.db import SearchHit, open_db, search_documents
-from refvault.indexer import INDEX_FILENAME, index_vault, init_vault
-from refvault.parsers import parse_markdown
+from refvault.db import open_db, search_documents
+from refvault.indexer import INDEX_FILENAME, README_FILENAME, index_vault, init_vault
+from refvault.parsers import parse_plain_text
 from refvault.search import find_documents, format_search_results, sanitize_fts_query
 
 
@@ -101,25 +101,17 @@ class TestSearchAndFormatting(unittest.TestCase):
         self.db_path = self.root / "local_state" / "index.db"
         init_vault(self.vault_dir, self.db_path, write_config=False)
 
-        (self.vault_dir / "Home" / "Boiler Manual Notes.md").write_text(
-            "---\n"
-            "title: Boiler Manual Notes\n"
-            "tags: [home, boiler, maintenance]\n"
-            "updated: 2026-12-29\n"
-            "summary: Service interval, reset steps, and engineer contact.\n"
-            "---\n\n"
+        (self.vault_dir / "Home" / "Boiler Manual Notes.txt").write_text(
+            "Service interval, reset steps, and engineer contact.\n\n"
             "Hold the boiler reset button for 5 seconds when pressure drops. "
-            "NOT an emergency unless leaking.\n",
+            "NOT an emergency unless leaking.\n\n"
+            "#home #boiler #maintenance\n",
             encoding="utf-8",
         )
-        (self.vault_dir / "Travel" / "Eurostar Packing Checklist.md").write_text(
-            "---\n"
-            "title: Eurostar Packing Checklist\n"
-            "tags: [travel, europe]\n"
-            "updated: 2026-12-28\n"
-            "summary: Plug adapter and train essentials.\n"
-            "---\n\n"
-            "Remember UK-to-EU plug adapter, Café reservation, and boarding pass.\n",
+        (self.vault_dir / "Travel" / "Eurostar Packing Checklist.txt").write_text(
+            "Plug adapter and train essentials.\n\n"
+            "Remember UK-to-EU plug adapter, Café reservation, and boarding pass.\n\n"
+            "#travel #europe\n",
             encoding="utf-8",
         )
         (self.vault_dir / "Home" / "Boiler Warranty 2026.pdf").write_bytes(
@@ -186,7 +178,7 @@ class TestSearchAndFormatting(unittest.TestCase):
         # Hyphenated term matches without FTS5 NOT-operator error.
         hyphen_hits = find_documents(self.db_path, "UK-to-EU")
         self.assertEqual(len(hyphen_hits), 1)
-        self.assertEqual(hyphen_hits[0].rel_path, "Travel/Eurostar Packing Checklist.md")
+        self.assertEqual(hyphen_hits[0].rel_path, "Travel/Eurostar Packing Checklist.txt")
 
         # Reserved FTS5 keyword searched literally.
         not_hits = find_documents(self.db_path, "NOT emergency")
@@ -205,7 +197,7 @@ class TestSearchAndFormatting(unittest.TestCase):
 
     def test_empty_query_browses_by_folder_and_tag(self) -> None:
         all_hits = find_documents(self.db_path, "")
-        self.assertEqual(len(all_hits), 4)  # README + 2 md + 1 pdf
+        self.assertEqual(len(all_hits), 4)  # README.txt + 2 .txt + 1 .pdf
 
         home_hits = find_documents(self.db_path, "   ", folder="Home/")
         self.assertEqual(len(home_hits), 2)
@@ -213,7 +205,7 @@ class TestSearchAndFormatting(unittest.TestCase):
 
         root_hits = find_documents(self.db_path, "", folder="/")
         self.assertEqual(len(root_hits), 1)
-        self.assertEqual(root_hits[0].rel_path, "README.md")
+        self.assertEqual(root_hits[0].rel_path, README_FILENAME)
 
         tag_hits = find_documents(self.db_path, "", tag="#Europe")
         self.assertEqual(len(tag_hits), 1)
@@ -282,37 +274,38 @@ class TestSearchAndFormatting(unittest.TestCase):
 
 class TestSanitizeFilename(unittest.TestCase):
     def test_preserves_unicode_and_strips_unsafe_characters(self) -> None:
-        self.assertEqual(sanitize_filename("Boiler Manual Notes"), "Boiler Manual Notes.md")
-        self.assertEqual(sanitize_filename("Boiler Manual Notes.md"), "Boiler Manual Notes.md")
-        self.assertEqual(sanitize_filename("Café Résumé — 2026"), "Café Résumé — 2026.md")
-        self.assertEqual(sanitize_filename("नमस्ते नोट्स"), "नमस्ते नोट्स.md")
+        self.assertEqual(sanitize_filename("Boiler Manual Notes"), "Boiler Manual Notes.txt")
+        self.assertEqual(sanitize_filename("Boiler Manual Notes.txt"), "Boiler Manual Notes.txt")
+        self.assertEqual(sanitize_filename("Café Résumé — 2026"), "Café Résumé — 2026.txt")
+        self.assertEqual(sanitize_filename("नमस्ते नोट्स"), "नमस्ते नोट्स.txt")
         self.assertEqual(
             sanitize_filename('HMRC: Tax/Return? 2025*2026|<>'),
-            "HMRC Tax Return 2025 2026.md",
+            "HMRC Tax Return 2025 2026.txt",
         )
         self.assertEqual(sanitize_filename("Boiler Warranty", suffix=".pdf"), "Boiler Warranty.pdf")
         self.assertEqual(
             sanitize_filename("Boiler Warranty.pdf", suffix=".pdf"),
             "Boiler Warranty.pdf",
         )
+        self.assertEqual(sanitize_filename("Legacy Note", suffix=".md"), "Legacy Note.md")
 
     def test_prevents_traversal_dotfiles_empty_and_reserved(self) -> None:
         for dangerous in ("..", "...", "/", "\\", "   ", "\x00\n\t", ".:*?"):
             result = sanitize_filename(dangerous)
-            self.assertEqual(result, "Untitled.md", msg=f"Failed for {dangerous!r}")
+            self.assertEqual(result, "Untitled.txt", msg=f"Failed for {dangerous!r}")
 
         traversal = sanitize_filename("../../etc/passwd")
         self.assertNotIn("..", traversal)
         self.assertNotIn("/", traversal)
         self.assertNotIn("\\", traversal)
-        self.assertTrue(traversal.endswith(".md"))
+        self.assertTrue(traversal.endswith(".txt"))
 
         hidden = sanitize_filename(".secret notes")
         self.assertFalse(hidden.startswith("."))
-        self.assertEqual(hidden, "secret notes.md")
+        self.assertEqual(hidden, "secret notes.txt")
 
-        self.assertEqual(sanitize_filename("CON"), "CON_note.md")
-        self.assertEqual(sanitize_filename("nul"), "nul_note.md")
+        self.assertEqual(sanitize_filename("CON"), "CON_note.txt")
+        self.assertEqual(sanitize_filename("nul"), "nul_note.txt")
 
 
 class TestCaptureAndOpen(unittest.TestCase):
@@ -328,7 +321,7 @@ class TestCaptureAndOpen(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_add_markdown_note_writes_frontmatter_and_reindexes(self) -> None:
+    def test_add_plain_text_note_writes_headerless_txt_with_inline_tags(self) -> None:
         res = add_note(
             self.vault_dir,
             self.db_path,
@@ -336,19 +329,25 @@ class TestCaptureAndOpen(unittest.TestCase):
             folder="Home/Decor",
             tags=["#home", "paint", "HOME"],
             summary="[Farrow & Ball] Matte emulsion codes.",
-            body="Walls: Cornforth White. Trim: All White.",
+            body="Walls: Cornforth White. Trim: All White. #paint",
         )
         self.assertIsInstance(res, AddResult)
         self.assertEqual(res.action, "created")
         self.assertIsNone(res.attachment_path)
         self.assertEqual(res.primary_path, res.note_path)
-        self.assertEqual(res.rel_path, "Home/Decor/Paint Codes Living Room.md")
+        self.assertEqual(res.rel_path, "Home/Decor/Paint Codes Living Room.txt")
         self.assertTrue(res.primary_path.is_file())
         self.assertEqual(res.index_stats.added, 1)
 
-        parsed = parse_markdown(res.primary_path, "2026-12-29")
-        self.assertEqual(parsed.title, "Paint Codes: Living Room")
-        self.assertEqual(parsed.tags, ("home", "paint"))
+        raw = res.primary_path.read_text(encoding="utf-8")
+        # Pure headerless plain text: zero YAML frontmatter and no duplicate #paint tag
+        self.assertFalse(raw.startswith("---"))
+        self.assertEqual(raw.lower().count("#paint"), 1)
+        self.assertIn("#home", raw)
+
+        parsed = parse_plain_text(res.primary_path, "2026-12-29")
+        self.assertEqual(parsed.title, "Paint Codes Living Room")
+        self.assertEqual(set(parsed.tags), {"home", "paint"})
         self.assertEqual(parsed.summary, "[Farrow & Ball] Matte emulsion codes.")
         self.assertIn("Cornforth White", parsed.body)
 
@@ -357,9 +356,9 @@ class TestCaptureAndOpen(unittest.TestCase):
         self.assertEqual(hits[0].rel_path, res.rel_path)
 
         index_text = (self.vault_dir / INDEX_FILENAME).read_text(encoding="utf-8")
-        self.assertIn("Paint Codes: Living Room", index_text)
+        self.assertIn("Paint Codes Living Room", index_text)
 
-    def test_add_pdf_copy_and_move_and_companion_note(self) -> None:
+    def test_add_pdf_copy_and_move_and_companion_txt_note(self) -> None:
         src_pdf = self.inbox_dir / "raw_scan_991.pdf"
         src_pdf.write_bytes(
             _build_sample_pdf(
@@ -368,7 +367,7 @@ class TestCaptureAndOpen(unittest.TestCase):
             )
         )
 
-        # Copy attachment only (no body/tags/summary -> no companion .md).
+        # Copy attachment only (no body/tags/summary -> no companion .txt).
         copy_res = add_note(
             self.vault_dir,
             self.db_path,
@@ -384,7 +383,7 @@ class TestCaptureAndOpen(unittest.TestCase):
         self.assertTrue(copy_res.primary_path.is_file())
         self.assertEqual(len(find_documents(self.db_path, "GS77410")), 1)
 
-        # Move attachment WITH tags/body -> removes source and writes companion .md.
+        # Move attachment WITH tags/body -> removes source and writes companion .txt.
         move_src = self.inbox_dir / "accountant_summary.pdf"
         move_src.write_bytes(
             _build_sample_pdf(
@@ -409,11 +408,14 @@ class TestCaptureAndOpen(unittest.TestCase):
         self.assertIsNotNone(move_res.note_path)
         assert move_res.attachment_path is not None
         assert move_res.note_path is not None
+        self.assertEqual(move_res.note_path.suffix, ".txt")
         self.assertTrue(move_res.attachment_path.is_file())
         self.assertTrue(move_res.note_path.is_file())
         note_content = move_res.note_path.read_text(encoding="utf-8")
-        self.assertIn("[SA302 2025-26.pdf](SA302%202025-26.pdf)", note_content)
+        self.assertFalse(note_content.startswith("---"))
+        self.assertIn("Attachment: SA302 2025-26.pdf", note_content)
         self.assertIn("Filed online before 31 January.", note_content)
+        self.assertIn("#taxes #hmrc", note_content)
 
         # Both the PDF text and companion note body are searchable.
         self.assertEqual(len(find_documents(self.db_path, "TAX8821")), 1)
@@ -497,7 +499,7 @@ class TestCaptureAndOpen(unittest.TestCase):
 
         # Exact relative path inside vault.
         self.assertEqual(
-            resolve_open_target(self.vault_dir, self.db_path, "Home/Boiler Engineer Contact.md"),
+            resolve_open_target(self.vault_dir, self.db_path, "Home/Boiler Engineer Contact.txt"),
             added.primary_path,
         )
         # Exact absolute path inside vault.
@@ -532,7 +534,7 @@ class TestCaptureAndOpen(unittest.TestCase):
             resolve_open_target(self.vault_dir, self.db_path, "completely_unmatched_xyz_999")
 
     def test_open_file_cross_platform_dry_run_and_spawn(self) -> None:
-        target = self.vault_dir / "README.md"
+        target = self.vault_dir / README_FILENAME
 
         with mock.patch("refvault.capture.sys.platform", "darwin"):
             cmd = open_file(target, dry_run=True)
@@ -557,7 +559,7 @@ class TestCaptureAndOpen(unittest.TestCase):
                 fake_startfile.assert_called_once_with(str(target.resolve()))
 
         with self.assertRaises(FileNotFoundError):
-            open_file(self.vault_dir / "missing.md", dry_run=True)
+            open_file(self.vault_dir / "missing.txt", dry_run=True)
 
 
 if __name__ == "__main__":

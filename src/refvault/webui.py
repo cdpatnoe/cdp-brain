@@ -1,12 +1,13 @@
 """On-demand, local-only accessible web UI server for Reference Vault.
 
 Uses Python standard library ``http.server`` only (zero external web frameworks,
-zero background daemons) and binds strictly to loopback addresses.
+zero background daemons) and binds strictly to loopback addresses. Serves pure
+plain-text ``.txt`` notes (with read/edit support for existing legacy ``.md``
+files), PDFs, and images with zero HTML rendering of note content.
 """
 
 from __future__ import annotations
 
-import html
 import json
 import mimetypes
 import os
@@ -31,7 +32,6 @@ from refvault.parsers import (
     SUPPORTED_PDF_EXTENSIONS,
     SUPPORTED_TEXT_EXTENSIONS,
     parse_file,
-    parse_frontmatter,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -67,19 +67,6 @@ _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _FILENAME_UNSAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WHITESPACE_RE = re.compile(r"\s+")
 _FTS_TOKEN_RE = re.compile(r'"([^"]*)"|(\S+)')
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
-_UL_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
-_OL_RE = re.compile(r"^\s*\d+\.\s+(.*)$")
-_BQ_RE = re.compile(r"^\s*>\s?(.*)$")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
-_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-_BOLD_AST_RE = re.compile(r"\*\*(.+?)\*\*")
-_BOLD_UND_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
-_ITALIC_AST_RE = re.compile(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)")
-_ITALIC_UND_RE = re.compile(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)")
-_CTRL_AND_SPACE_RE = re.compile(r"[\x00-\x20]+")
 
 
 def _normalize_bind_host(host: str) -> str:
@@ -194,16 +181,17 @@ def _safe_folder_rel(folder: str) -> str:
 
 
 def _sanitize_note_filename(title: str) -> str:
-    """Turn a note title into a clean, human-readable ``.md`` filename."""
+    """Turn a note title into a clean, human-readable ``.txt`` filename."""
     cleaned = _FILENAME_UNSAFE_RE.sub("", title)
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip().strip(".")
+    if cleaned.lower().endswith(".txt"):
+        cleaned = cleaned[:-4].strip().strip(".")
     if not cleaned:
         cleaned = "Untitled Note"
-    if not cleaned.lower().endswith(".md"):
-        cleaned = f"{cleaned}.md"
-    if cleaned.lower() == INDEX_FILENAME.lower():
-        cleaned = "Index Note.md"
-    return cleaned
+    filename = f"{cleaned}.txt"
+    if filename.lower() == INDEX_FILENAME.lower():
+        filename = "Index Note.txt"
+    return filename
 
 
 def sanitize_fts_query(raw_query: str) -> str:
@@ -240,292 +228,6 @@ def sanitize_fts_query(raw_query: str) -> str:
                 terms.append(f'"{escaped}"')
 
     return " ".join(terms)
-
-
-def _is_safe_link_url(raw_url: str) -> tuple[bool, bool, str]:
-    """Validate a Markdown link target.
-
-    Returns ``(is_safe, is_external, cleaned_url)``.
-    Allows ``http://``, ``https://``, fragment ``#...``, and relative vault
-    links. Rejects ``javascript:``, ``data:``, ``vbscript:``, protocol-relative
-    ``//...``, and control-character obfuscated schemes.
-    """
-    url = raw_url.strip()
-    if url.startswith("<") and url.endswith(">"):
-        url = url[1:-1].strip()
-    if not url:
-        return False, False, ""
-
-    collapsed = _CTRL_AND_SPACE_RE.sub("", url)
-    if not collapsed:
-        return False, False, ""
-    if collapsed.startswith("//"):
-        return False, False, ""
-
-    parsed = urlsplit(collapsed)
-    scheme = parsed.scheme.lower()
-    if scheme:
-        if scheme in ("http", "https"):
-            return True, True, url
-        return False, False, ""
-
-    # Relative or fragment link with no scheme.
-    return True, False, url
-
-
-def _render_inline_safe(text: str) -> str:
-    """HTML-escape *text* first, then apply safe inline Markdown formatting."""
-    # Extract inline code spans first so Markdown markers inside them stay literal.
-    code_placeholders: list[str] = []
-
-    def _replace_code(match: re.Match[str]) -> str:
-        idx = len(code_placeholders)
-        code_placeholders.append(f"<code>{html.escape(match.group(1), quote=True)}</code>")
-        return f"\x00CODE{idx}\x00"
-
-    working = _INLINE_CODE_RE.sub(_replace_code, text)
-
-    # Extract Markdown links before escaping so we can inspect raw URLs safely.
-    link_placeholders: list[str] = []
-
-    def _replace_link(match: re.Match[str]) -> str:
-        label_raw = match.group(1)
-        url_raw = match.group(2)
-        idx = len(link_placeholders)
-        safe_label = html.escape(label_raw, quote=True)
-        is_safe, is_external, cleaned_url = _is_safe_link_url(url_raw)
-        if not is_safe:
-            link_placeholders.append(safe_label)
-        elif is_external:
-            escaped_url = html.escape(cleaned_url, quote=True)
-            link_placeholders.append(
-                f'<a href="{escaped_url}" target="_blank" rel="noopener noreferrer">{safe_label}</a>'
-            )
-        elif cleaned_url.startswith("#"):
-            escaped_url = html.escape(cleaned_url, quote=True)
-            link_placeholders.append(f'<a href="{escaped_url}">{safe_label}</a>')
-        else:
-            escaped_url = html.escape(cleaned_url, quote=True)
-            link_placeholders.append(
-                f'<a href="#{escaped_url}" data-vault-link="{escaped_url}">{safe_label}</a>'
-            )
-        return f"\x00LINK{idx}\x00"
-
-    working = _MD_LINK_RE.sub(_replace_link, working)
-
-    # Escape ALL remaining untrusted HTML before applying emphasis tags.
-    escaped = html.escape(working, quote=True)
-    escaped = _BOLD_AST_RE.sub(r"<strong>\1</strong>", escaped)
-    escaped = _BOLD_UND_RE.sub(r"<strong>\1</strong>", escaped)
-    escaped = _ITALIC_AST_RE.sub(r"<em>\1</em>", escaped)
-    escaped = _ITALIC_UND_RE.sub(r"<em>\1</em>", escaped)
-
-    # Restore links and code spans (both already strictly escaped).
-    for idx, link_html in enumerate(link_placeholders):
-        escaped = escaped.replace(f"\x00LINK{idx}\x00", link_html)
-    for idx, code_html in enumerate(code_placeholders):
-        escaped = escaped.replace(f"\x00CODE{idx}\x00", code_html)
-
-    return escaped
-
-
-def _split_table_row(line: str) -> list[str]:
-    stripped = line.strip()
-    if stripped.startswith("|"):
-        stripped = stripped[1:]
-    if stripped.endswith("|"):
-        stripped = stripped[:-1]
-    return [cell.strip() for cell in stripped.split("|")]
-
-
-def _format_list_item(raw_item: str) -> str:
-    """Format a list item, handling GFM task list prefixes accessibly."""
-    lowered = raw_item.lstrip()
-    if lowered.startswith("[x] ") or lowered.startswith("[X] "):
-        content = _render_inline_safe(lowered[4:])
-        return (
-            '<span class="task-marker" aria-hidden="true">[x]</span> '
-            '<span class="visually-hidden">Completed: </span>'
-            f"{content}"
-        )
-    if lowered.startswith("[ ] "):
-        content = _render_inline_safe(lowered[4:])
-        return (
-            '<span class="task-marker" aria-hidden="true">[ ]</span> '
-            '<span class="visually-hidden">Not completed: </span>'
-            f"{content}"
-        )
-    return _render_inline_safe(raw_item)
-
-
-def render_markdown_safe(
-    md_text: str,
-    *,
-    heading_base_level: int = 1,
-) -> str:
-    """Render Markdown to clean, XSS-safe HTML using Python stdlib only.
-
-    All untrusted raw HTML is escaped via ``html.escape`` before formatting.
-    When *heading_base_level* > 1 (e.g. ``3`` inside a document reader pane
-    under an ``<h2>`` document title), Markdown heading levels are shifted and
-    clamped so there are no duplicate ``<h1>`` elements or skipped levels.
-    """
-    lines = md_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-
-    # Determine minimum heading level in the document so shifting never skips levels.
-    min_md_heading = 6
-    in_fence_scan = False
-    for line in lines:
-        if line.strip().startswith("```"):
-            in_fence_scan = not in_fence_scan
-            continue
-        if in_fence_scan:
-            continue
-        m = _HEADING_RE.match(line)
-        if m:
-            min_md_heading = min(min_md_heading, len(m.group(1)))
-
-    out: list[str] = []
-    i = 0
-    n = len(lines)
-    base_level = max(1, min(6, heading_base_level))
-
-    while i < n:
-        line = lines[i]
-        stripped = line.strip()
-
-        if not stripped:
-            i += 1
-            continue
-
-        # Fenced code block
-        if stripped.startswith("```"):
-            fence_lang = stripped[3:].strip()
-            code_lines: list[str] = []
-            i += 1
-            while i < n and not lines[i].strip().startswith("```"):
-                code_lines.append(lines[i])
-                i += 1
-            if i < n and lines[i].strip().startswith("```"):
-                i += 1
-            escaped_code = html.escape("\n".join(code_lines), quote=True)
-            label = (
-                f"Code block ({html.escape(fence_lang, quote=True)})"
-                if fence_lang
-                else "Code block"
-            )
-            out.append(
-                f'<pre class="code-block" role="region" aria-label="{label}" tabindex="0">'
-                f"<code>{escaped_code}</code></pre>"
-            )
-            continue
-
-        # Horizontal rule
-        if _HR_RE.match(line):
-            out.append("<hr>")
-            i += 1
-            continue
-
-        # Heading
-        h_match = _HEADING_RE.match(line)
-        if h_match:
-            raw_level = len(h_match.group(1))
-            if base_level > 1:
-                level = min(6, base_level + (raw_level - min_md_heading))
-            else:
-                level = min(6, raw_level)
-            out.append(f"<h{level}>{_render_inline_safe(h_match.group(2))}</h{level}>")
-            i += 1
-            continue
-
-        # Table (header row + separator row)
-        if (
-            "|" in line
-            and i + 1 < n
-            and _TABLE_SEP_RE.match(lines[i + 1])
-        ):
-            headers = _split_table_row(line)
-            i += 2
-            body_rows: list[list[str]] = []
-            while i < n and lines[i].strip() and "|" in lines[i]:
-                body_rows.append(_split_table_row(lines[i]))
-                i += 1
-            thead_cells = "".join(
-                f'<th scope="col">{_render_inline_safe(cell)}</th>' for cell in headers
-            )
-            tbody_html_rows: list[str] = []
-            for row in body_rows:
-                padded = row + [""] * max(0, len(headers) - len(row))
-                tds = "".join(
-                    f"<td>{_render_inline_safe(cell)}</td>" for cell in padded[: len(headers)]
-                )
-                tbody_html_rows.append(f"<tr>{tds}</tr>")
-            out.append(
-                '<div class="table-wrap" role="region" aria-label="Data table" tabindex="0">'
-                f"<table><thead><tr>{thead_cells}</tr></thead>"
-                f"<tbody>{''.join(tbody_html_rows)}</tbody></table></div>"
-            )
-            continue
-
-        # Blockquote
-        if _BQ_RE.match(line):
-            bq_lines: list[str] = []
-            while i < n:
-                bq_m = _BQ_RE.match(lines[i])
-                if not bq_m:
-                    break
-                bq_lines.append(bq_m.group(1))
-                i += 1
-            inner_html = render_markdown_safe("\n".join(bq_lines), heading_base_level=base_level)
-            out.append(f"<blockquote>{inner_html}</blockquote>")
-            continue
-
-        # Unordered list
-        if _UL_RE.match(line):
-            items: list[str] = []
-            while i < n:
-                ul_m = _UL_RE.match(lines[i])
-                if not ul_m:
-                    break
-                items.append(f"<li>{_format_list_item(ul_m.group(1))}</li>")
-                i += 1
-            out.append(f"<ul>{''.join(items)}</ul>")
-            continue
-
-        # Ordered list
-        if _OL_RE.match(line):
-            items = []
-            while i < n:
-                ol_m = _OL_RE.match(lines[i])
-                if not ol_m:
-                    break
-                items.append(f"<li>{_format_list_item(ol_m.group(1))}</li>")
-                i += 1
-            out.append(f"<ol>{''.join(items)}</ol>")
-            continue
-
-        # Paragraph
-        para_lines: list[str] = []
-        while i < n:
-            cur = lines[i]
-            cur_stripped = cur.strip()
-            if (
-                not cur_stripped
-                or cur_stripped.startswith("```")
-                or _HR_RE.match(cur)
-                or _HEADING_RE.match(cur)
-                or _BQ_RE.match(cur)
-                or _UL_RE.match(cur)
-                or _OL_RE.match(cur)
-                or ("|" in cur and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1]))
-            ):
-                break
-            para_lines.append(_render_inline_safe(cur_stripped))
-            i += 1
-        if para_lines:
-            out.append(f"<p>{'<br>'.join(para_lines)}</p>")
-
-    return "\n".join(out)
 
 
 def _discover_vault_folders(vault_path: Path, docs: list[DocumentRow]) -> list[str]:
@@ -573,8 +275,6 @@ def _hit_to_dict(hit: SearchHit) -> dict[str, Any]:
 
 def _doc_kind_for_suffix(suffix: str) -> str:
     ext = suffix.lower()
-    if ext == ".md":
-        return "markdown"
     if ext in SUPPORTED_TEXT_EXTENSIONS:
         return "text"
     if ext in SUPPORTED_PDF_EXTENSIONS:
@@ -590,36 +290,12 @@ def _sanitize_disposition_filename(name: str) -> str:
     return ascii_safe or "file"
 
 
-def _build_new_note_markdown(
-    *,
-    title: str,
-    tags: list[str],
-    summary: str,
-    body: str,
-) -> str:
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    clean_tags = [t.lstrip("#").strip() for t in tags if t.lstrip("#").strip()]
-    tags_yaml = ", ".join(clean_tags)
-    clean_title = title.replace("\n", " ").strip() or "Untitled Note"
-    clean_summary = summary.replace("\n", " ").strip()
-
-    lines = [
-        "---",
-        f"title: {clean_title}",
-        f"tags: [{tags_yaml}]",
-        f"updated: {today}",
-    ]
-    if clean_summary:
-        lines.append(f"summary: {clean_summary}")
-    lines.append("---")
-    lines.append("")
-    if body.strip():
-        lines.append(body.rstrip())
-    else:
-        lines.append(f"# {clean_title}")
-        lines.append("")
-    lines.append("")
-    return "\n".join(lines)
+def _build_new_note_text(body: str) -> str:
+    """Normalize plain-text content for a newly created headerless ``.txt`` note."""
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized and not normalized.endswith("\n"):
+        normalized += "\n"
+    return normalized
 
 
 class VaultHTTPServer(ThreadingHTTPServer):
@@ -664,6 +340,7 @@ class VaultRequestHandler(BaseHTTPRequestHandler):
 
     def _add_security_headers(self, *, is_api: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", CSP_HEADER)
         if is_api:
@@ -940,21 +617,12 @@ class VaultRequestHandler(BaseHTTPRequestHandler):
         suffix = target.suffix.lower()
         kind = _doc_kind_for_suffix(suffix)
         content: str | None = None
-        rendered_html = ""
         file_url: str | None = None
         editable = False
 
-        if kind == "markdown":
+        if kind == "text":
             content = target.read_text(encoding="utf-8", errors="replace")
-            _, body = parse_frontmatter(content)
-            rendered_html = render_markdown_safe(body, heading_base_level=3)
             editable = rel_posix.lower() != INDEX_FILENAME.lower()
-        elif kind == "text":
-            content = target.read_text(encoding="utf-8", errors="replace")
-            rendered_html = (
-                '<pre class="plain-text-view" role="region" aria-label="Plain text document" '
-                f'tabindex="0">{html.escape(content, quote=True)}</pre>'
-            )
         elif kind in ("pdf", "image"):
             file_url = f"/api/file?path={quote(rel_posix, safe='/')}"
 
@@ -969,7 +637,6 @@ class VaultRequestHandler(BaseHTTPRequestHandler):
             "summary": row_meta["summary"],
             "editable": editable,
             "content": content,
-            "html": rendered_html,
             "file_url": file_url,
         }
 
@@ -1037,7 +704,7 @@ class VaultRequestHandler(BaseHTTPRequestHandler):
         create_only = bool(payload.get("create_only", False))
 
         if raw_path is None:
-            # Support creating a new note from structured dialog fields.
+            # Create a new headerless .txt note from dialog fields (title, folder, body).
             title = str(payload.get("title", "")).strip()
             if not title:
                 self._send_json(
@@ -1052,24 +719,11 @@ class VaultRequestHandler(BaseHTTPRequestHandler):
                 return
             filename = _sanitize_note_filename(title)
             rel_path = f"{folder_rel}/{filename}" if folder_rel else filename
-            raw_tags = payload.get("tags", [])
-            if isinstance(raw_tags, str):
-                tags_list = [part.strip() for part in raw_tags.split(",") if part.strip()]
-            elif isinstance(raw_tags, list):
-                tags_list = [str(part).strip() for part in raw_tags if str(part).strip()]
-            else:
-                tags_list = []
-            summary = str(payload.get("summary", ""))
             body_text = str(payload.get("body", ""))
             content_str = (
                 raw_content
                 if isinstance(raw_content, str)
-                else _build_new_note_markdown(
-                    title=title,
-                    tags=tags_list,
-                    summary=summary,
-                    body=body_text,
-                )
+                else _build_new_note_text(body_text)
             )
         else:
             if not isinstance(raw_path, str):
@@ -1087,13 +741,6 @@ class VaultRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
-        if target.suffix.lower() != ".md":
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"error": "Only Markdown (.md) files can be saved."},
-            )
-            return
-
         if target.name.lower() == INDEX_FILENAME.lower():
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
@@ -1101,7 +748,22 @@ class VaultRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        suffix = target.suffix.lower()
+        if suffix not in SUPPORTED_TEXT_EXTENSIONS:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Only plain text (.txt) files (and existing legacy .md files) can be saved."},
+            )
+            return
+
         with self.server.write_lock:
+            if suffix == ".md" and not target.exists():
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "New notes must use .txt; only existing legacy .md files can be edited."},
+                )
+                return
+
             if create_only and target.exists():
                 self._send_json(
                     HTTPStatus.CONFLICT,

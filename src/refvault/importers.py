@@ -28,6 +28,7 @@ from refvault.indexer import INDEX_FILENAME, IndexStats, index_vault
 from refvault.parsers import (
     SUPPORTED_IMAGE_EXTENSIONS,
     SUPPORTED_PDF_EXTENSIONS,
+    extract_inline_tags,
     parse_frontmatter,
 )
 from refvault.privacy import SensitiveFinding, scan_sensitive
@@ -38,8 +39,18 @@ _IGNORED_FILENAMES = frozenset({INDEX_FILENAME, "desktop.ini", "Thumbs.db", "Ico
 _NOTION_UUID_SUFFIX_RE = re.compile(r"[\s_-]+[0-9a-fA-F]{32}(?:_all)?$")
 _FORBIDDEN_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WHITESPACE_RE = re.compile(r"\s+")
-_MD_LINK_RE = re.compile(r"(!?\[[^\]]*\]\()([^)\r\n]+)(\))")
+_INLINE_TAG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_MD_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)\r\n]+)\)")
 _HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
+_MD_ANY_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.*?)\s*#*\s*$")
+_MD_BQ_RE = re.compile(r"^\s*>\s?")
+_MD_HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
+_MD_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_MD_BOLD_AST_RE = re.compile(r"\*\*(.+?)\*\*")
+_MD_BOLD_UND_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
+_MD_ITALIC_AST_RE = re.compile(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)")
+_MD_ITALIC_UND_RE = re.compile(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)")
+_MD_STRIKE_RE = re.compile(r"~~(.+?)~~")
 _MD_DECOR_RE = re.compile(r"[`*_~]+")
 _ISO_DATE_RE = re.compile(r"\b(\d{4})[-/](\d{2})[-/](\d{2})\b")
 _ENEX_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})T\d{6}Z?$")
@@ -194,7 +205,7 @@ class ImportReport:
 
 
 # ---------------------------------------------------------------------------
-# Shared naming, path-safety, frontmatter, and date helpers
+# Shared naming, path-safety, plain-text rendering, and date helpers
 # ---------------------------------------------------------------------------
 
 
@@ -227,7 +238,7 @@ def _sanitize_filename(raw: str, *, fallback: str = "Untitled", default_ext: str
     if default_ext and not Path(cleaned).suffix:
         cleaned = f"{cleaned}{default_ext}"
     if cleaned.lower() == INDEX_FILENAME.lower():
-        cleaned = "imported-index.md"
+        cleaned = "imported-index.txt"
     return cleaned
 
 
@@ -273,13 +284,21 @@ def _allocate_dest_path(
         counter += 1
 
 
+def _to_inline_tag(raw: str) -> str:
+    cleaned = raw.strip().strip("'\"").lstrip("#").strip()
+    cleaned = cleaned.replace(",", " ").replace("[", "").replace("]", "").strip()
+    cleaned = _WHITESPACE_RE.sub("-", cleaned)
+    cleaned = _INLINE_TAG_CLEAN_RE.sub("", cleaned).strip("-_")
+    if not cleaned or not cleaned[0].isalpha():
+        return ""
+    return cleaned[:40]
+
+
 def _normalize_tags(raw_tags: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     seen: set[str] = set()
     result: list[str] = []
     for raw in raw_tags:
-        tag = raw.strip().strip("'\"").lstrip("#").strip()
-        tag = tag.replace(",", " ").replace("[", "").replace("]", "").strip()
-        tag = _WHITESPACE_RE.sub(" ", tag)
+        tag = _to_inline_tag(raw)
         if not tag:
             continue
         key = tag.lower()
@@ -368,46 +387,78 @@ def _extract_summary(body: str) -> str:
     return ""
 
 
-def _yaml_scalar(value: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
-    if not cleaned:
-        return '""'
-    needs_quote = (
-        cleaned[0] in ("'", '"', "[", "{", "#", "-", "?", "!", "&", "*", "@", "`")
-        or ": " in cleaned
-        or cleaned.endswith(":")
-    )
-    if needs_quote:
-        escaped = cleaned.replace("\\", "\\\\").replace('"', "'")
-        return f'"{escaped}"'
-    return cleaned
+def _strip_inline_markdown(line: str) -> str:
+    text = _MD_INLINE_CODE_RE.sub(r"\1", line)
+    text = _MD_BOLD_AST_RE.sub(r"\1", text)
+    text = _MD_BOLD_UND_RE.sub(r"\1", text)
+    text = _MD_ITALIC_AST_RE.sub(r"\1", text)
+    text = _MD_ITALIC_UND_RE.sub(r"\1", text)
+    text = _MD_STRIKE_RE.sub(r"\1", text)
+    return text
 
 
-def _render_markdown_document(
+def _markdown_to_plain_text(md_text: str, *, drop_leading_title: str | None = None) -> str:
+    """Convert Markdown body text into clean, readable plain text."""
+    lines = md_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    out: list[str] = []
+    in_code = False
+    dropped_title = False
+    norm_title = drop_leading_title.strip().lower() if drop_leading_title else None
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            out.append(raw_line.rstrip())
+            continue
+        if _MD_HR_RE.match(raw_line):
+            out.append("")
+            continue
+
+        h_match = _MD_ANY_HEADING_RE.match(raw_line)
+        if h_match:
+            heading_text = _strip_inline_markdown(h_match.group(1)).strip()
+            if (
+                not dropped_title
+                and norm_title
+                and not any(line.strip() for line in out)
+                and heading_text.lower() == norm_title
+            ):
+                dropped_title = True
+                continue
+            out.append(heading_text)
+            continue
+
+        cleaned = _MD_BQ_RE.sub("", raw_line)
+        cleaned = _strip_inline_markdown(cleaned)
+        out.append(cleaned.rstrip())
+
+    collapsed = "\n".join(out)
+    collapsed = re.sub(r"\n{3,}", "\n\n", collapsed)
+    return collapsed.strip()
+
+
+def _render_plain_text_document(
     *,
-    title: str,
-    tags: tuple[str, ...],
-    updated: str,
-    summary: str,
     body: str,
+    tags: tuple[str, ...],
 ) -> str:
-    """Render a normalized Markdown note with clean Reference Vault YAML frontmatter."""
-    tags_inline = ", ".join(tags)
-    fm_lines = [
-        "---",
-        f"title: {_yaml_scalar(title)}",
-        f"tags: [{tags_inline}]",
-        f"updated: {_yaml_scalar(updated)}",
-    ]
-    if summary:
-        fm_lines.append(f"summary: {_yaml_scalar(summary)}")
-    fm_lines.append("---")
-
+    """Render a pure headerless plain-text note with optional trailing inline ``#tags``."""
+    sections: list[str] = []
     clean_body = body.strip()
     if clean_body:
-        return "\n".join(fm_lines) + "\n\n" + clean_body + "\n"
-    return "\n".join(fm_lines) + "\n"
+        sections.append(clean_body)
+
+    existing_tags = {t.lower() for t in extract_inline_tags(clean_body)}
+    missing_tags = [tag for tag in tags if tag.lower() not in existing_tags]
+    if missing_tags:
+        sections.append(" ".join(f"#{tag}" for tag in missing_tags))
+
+    if not sections:
+        return ""
+    return "\n\n".join(sections) + "\n"
 
 
 def _merge_findings(
@@ -422,10 +473,6 @@ def _merge_findings(
                 seen.add(key)
                 merged.append(finding)
     return tuple(merged)
-
-
-def _encode_md_link_path(rel_posix: str) -> str:
-    return urllib.parse.quote(rel_posix, safe="/.-_~")
 
 
 # ---------------------------------------------------------------------------
@@ -639,7 +686,7 @@ def import_notion(
     class _PreparedNotionNote:
         src_md: Path
         rel_src: str
-        dest_md: Path
+        dest_txt: Path
         folder_label: str
         title: str
         tags: tuple[str, ...]
@@ -650,7 +697,7 @@ def import_notion(
         blocked: bool
 
     prepared_notes: list[_PreparedNotionNote] = []
-    dest_md_by_src: dict[Path, Path] = {}
+    dest_txt_by_src: dict[Path, Path] = {}
 
     for src_md in md_files:
         rel_src = src_md.relative_to(source_root).as_posix()
@@ -720,7 +767,7 @@ def import_notion(
 
         # Scan raw text + title/tags + cleaned filename + companion attachment names.
         scan_lists: list[list[SensitiveFinding]] = [
-            scan_sensitive(raw_text, filename=f"{clean_stem}.md"),
+            scan_sensitive(raw_text, filename=f"{clean_stem}.txt"),
             scan_sensitive(f"{title}\n{' '.join(combined_tags)}\n{summary}"),
         ]
         for comp_att in companion_attachments_by_md.get(src_md.resolve(), ()):
@@ -731,21 +778,21 @@ def import_notion(
         findings = _merge_findings(*scan_lists)
         blocked = bool(findings) and not allow_sensitive
 
-        dest_md = _allocate_dest_path(
+        dest_txt = _allocate_dest_path(
             dest_dir,
-            f"{clean_stem}.md",
+            f"{clean_stem}.txt",
             reserved,
             vault_root=vault_root,
             commit=not blocked,
         )
         if not blocked:
-            dest_md_by_src[src_md.resolve()] = dest_md
+            dest_txt_by_src[src_md.resolve()] = dest_txt
 
         prepared_notes.append(
             _PreparedNotionNote(
                 src_md=src_md,
                 rel_src=rel_src,
-                dest_md=dest_md,
+                dest_txt=dest_txt,
                 folder_label=folder_label,
                 title=title,
                 tags=combined_tags,
@@ -757,13 +804,14 @@ def import_notion(
             )
         )
 
-    # Pass 2: Rewrite relative links, attach linked/companion assets, and write if not dry_run.
+    # Pass 2: Convert Markdown & links to plain text, attach linked/companion assets, and write if not dry_run.
     items: list[ImportedItem] = []
     handled_attachments: set[Path] = set()
 
     for note in prepared_notes:
         note_attachments: list[tuple[Path, Path]] = []  # (src_att, dest_att)
         note_att_map: dict[Path, Path] = {}
+        linked_attachments: set[Path] = set()
 
         def _attach_file(src_att: Path) -> Path:
             resolved_att = src_att.resolve()
@@ -776,7 +824,7 @@ def import_notion(
                 default_ext=src_att.suffix.lower(),
             )
             dest_att = _allocate_dest_path(
-                note.dest_md.parent,
+                note.dest_txt.parent,
                 cleaned_att_name,
                 reserved,
                 vault_root=vault_root,
@@ -788,47 +836,68 @@ def import_notion(
             return dest_att
 
         def _rewrite_link(match: re.Match[str]) -> str:
-            prefix, raw_target, suffix = match.group(1), match.group(2), match.group(3)
-            url_part, title_part = _split_md_link_target(raw_target)
+            label = match.group(2).strip()
+            raw_target = match.group(3)
+            url_part, _ = _split_md_link_target(raw_target)
             lower_url = url_part.lower()
+
+            if lower_url.startswith(("javascript:", "vbscript:", "data:")):
+                return label
+
             if (
                 not url_part
                 or url_part.startswith("#")
                 or url_part.startswith("/")
-                or lower_url.startswith(("http://", "https://", "mailto:", "tel:", "data:"))
+                or lower_url.startswith(("http://", "https://", "mailto:", "tel:"))
             ):
-                return match.group(0)
+                if label and url_part and label != url_part:
+                    return f"{label} ({url_part})"
+                return label or url_part
 
-            path_part, frag_sep, frag = url_part.partition("#")
-            path_part, query_sep, query = path_part.partition("?")
+            path_part, _, _ = url_part.partition("#")
+            path_part, _, _ = path_part.partition("?")
             decoded_path = urllib.parse.unquote(path_part)
             resolved_target = _resolve_notion_source_target(note.src_md, decoded_path, source_root)
             if resolved_target is None:
-                return match.group(0)
+                return label or url_part
 
             target_suffix = resolved_target.suffix.lower()
             if target_suffix in _ATTACHMENT_EXTENSIONS:
                 dest_att = _attach_file(resolved_target)
-                rel_new = Path(os.path.relpath(dest_att, note.dest_md.parent)).as_posix()
-                encoded = _encode_md_link_path(rel_new)
-                rebuilt = f"{encoded}{query_sep}{query}{frag_sep}{frag}{title_part}"
-                return f"{prefix}{rebuilt}{suffix}"
+                linked_attachments.add(resolved_target.resolve())
+                rel_new = Path(os.path.relpath(dest_att, note.dest_txt.parent)).as_posix()
+                if label and label.lower() != rel_new.lower():
+                    return f"{label} ({rel_new})"
+                return rel_new
 
-            if target_suffix == ".md" and resolved_target in dest_md_by_src:
-                dest_other = dest_md_by_src[resolved_target]
-                rel_new = Path(os.path.relpath(dest_other, note.dest_md.parent)).as_posix()
-                encoded = _encode_md_link_path(rel_new)
-                rebuilt = f"{encoded}{query_sep}{query}{frag_sep}{frag}{title_part}"
-                return f"{prefix}{rebuilt}{suffix}"
+            if target_suffix == ".md" and resolved_target in dest_txt_by_src:
+                dest_other = dest_txt_by_src[resolved_target]
+                rel_new = Path(os.path.relpath(dest_other, note.dest_txt.parent)).as_posix()
+                if label and label.lower() != rel_new.lower():
+                    return f"{label} ({rel_new})"
+                return rel_new
 
-            return match.group(0)
+            return label or url_part
 
         rewritten_body = _MD_LINK_RE.sub(_rewrite_link, note.body)
+        plain_body = _markdown_to_plain_text(rewritten_body, drop_leading_title=note.title)
 
         # Also include any unlinked companion attachments from the page's companion folder.
+        unlinked_companion_dests: list[Path] = []
         for comp_att in companion_attachments_by_md.get(note.src_md.resolve(), ()):
             if comp_att not in note_att_map:
-                _attach_file(comp_att)
+                dest_att = _attach_file(comp_att)
+                unlinked_companion_dests.append(dest_att)
+            elif comp_att not in linked_attachments:
+                unlinked_companion_dests.append(note_att_map[comp_att])
+
+        if unlinked_companion_dests:
+            att_lines = ["Attachments:"]
+            for dest_att in unlinked_companion_dests:
+                rel_new = Path(os.path.relpath(dest_att, note.dest_txt.parent)).as_posix()
+                att_lines.append(f"- {rel_new}")
+            att_block = "\n".join(att_lines)
+            plain_body = f"{plain_body}\n\n{att_block}" if plain_body else att_block
 
         # Check linked attachment filenames for sensitive hints too.
         extra_findings: list[list[SensitiveFinding]] = []
@@ -837,16 +906,13 @@ def import_notion(
         all_findings = _merge_findings(list(note.findings), *extra_findings)
         blocked = bool(all_findings) and not allow_sensitive
         if blocked and not note.blocked:
-            reserved.discard(_collision_key(note.dest_md))
+            reserved.discard(_collision_key(note.dest_txt))
             for _, dest_att in note_attachments:
                 reserved.discard(_collision_key(dest_att))
 
-        rendered_md = _render_markdown_document(
-            title=note.title,
+        rendered_txt = _render_plain_text_document(
+            body=plain_body,
             tags=note.tags,
-            updated=note.updated,
-            summary=note.summary,
-            body=rewritten_body,
         )
 
         written_attachments: list[ImportedAttachment] = []
@@ -871,8 +937,8 @@ def import_notion(
                     )
                 )
         else:
-            note.dest_md.parent.mkdir(parents=True, exist_ok=True)
-            note.dest_md.write_text(rendered_md, encoding="utf-8")
+            note.dest_txt.parent.mkdir(parents=True, exist_ok=True)
+            note.dest_txt.write_text(rendered_txt, encoding="utf-8")
             for src_att, dest_att in note_attachments:
                 dest_att.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_att, dest_att)
@@ -888,7 +954,7 @@ def import_notion(
         items.append(
             ImportedItem(
                 source=note.rel_src,
-                dest_rel_path=note.dest_md.relative_to(vault_root).as_posix(),
+                dest_rel_path=note.dest_txt.relative_to(vault_root).as_posix(),
                 title=note.title,
                 folder=note.folder_label,
                 tags=note.tags,
@@ -1080,8 +1146,8 @@ def _guess_extension_for_mime(mime: str) -> str:
     return guessed
 
 
-class _ENMLToMarkdownParser(HTMLParser):
-    """Convert Evernote ENML (XHTML subset) into clean, readable Markdown."""
+class _ENMLToPlainTextParser(HTMLParser):
+    """Convert Evernote ENML (XHTML subset) into clean, readable plain text."""
 
     def __init__(self, media_by_hash: dict[str, tuple[str, str]]) -> None:
         super().__init__(convert_charrefs=True)
@@ -1091,9 +1157,7 @@ class _ENMLToMarkdownParser(HTMLParser):
         self._parts: list[str] = []
         self._skip_depth = 0
         self._in_pre = False
-        self._in_code = False
         self._codeblock_div_depth = 0
-        self._blockquote_depth = 0
         self._list_stack: list[tuple[str, int]] = []  # ("ul"|"ol", counter)
         self._in_li = False
         self._li_started_content = False
@@ -1140,13 +1204,7 @@ class _ENMLToMarkdownParser(HTMLParser):
         if self._skip_depth > 0:
             return
 
-        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            level = int(tag[1])
-            self._ensure_blank_line()
-            self._emit("#" * level + " ")
-            return
-
-        if tag == "p":
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
             self._ensure_blank_line()
             return
 
@@ -1154,53 +1212,23 @@ class _ENMLToMarkdownParser(HTMLParser):
             style = attr_map.get("style", "").lower()
             if "en-codeblock:true" in style.replace(" ", ""):
                 self._ensure_blank_line()
-                self._emit("```\n")
                 self._codeblock_div_depth += 1
                 self._in_pre = True
                 return
-            if self._in_pre:
-                self._ensure_newline()
-                return
             self._ensure_newline()
-            if self._blockquote_depth > 0:
-                self._emit("> " * self._blockquote_depth)
             return
 
         if tag == "br":
             self._emit("\n")
-            if self._blockquote_depth > 0 and not self._in_pre:
-                self._emit("> " * self._blockquote_depth)
             return
 
         if tag == "hr":
             self._ensure_blank_line()
-            self._emit("---\n\n")
-            return
-
-        if tag in ("b", "strong"):
-            self._emit("**")
-            return
-
-        if tag in ("i", "em"):
-            self._emit("*")
             return
 
         if tag == "pre":
             self._ensure_blank_line()
-            self._emit("```\n")
             self._in_pre = True
-            return
-
-        if tag == "code":
-            if not self._in_pre:
-                self._emit("`")
-                self._in_code = True
-            return
-
-        if tag == "blockquote":
-            self._ensure_blank_line()
-            self._blockquote_depth += 1
-            self._emit("> " * self._blockquote_depth)
             return
 
         if tag in ("ul", "ol"):
@@ -1244,17 +1272,11 @@ class _ENMLToMarkdownParser(HTMLParser):
 
         if tag == "en-media":
             media_hash = attr_map.get("hash", "").strip().lower()
-            media_type = attr_map.get("type", "").strip().lower()
             if media_hash in self._media_by_hash:
-                filename, res_mime = self._media_by_hash[media_hash]
+                filename, _ = self._media_by_hash[media_hash]
                 self.referenced_hashes.add(media_hash)
-                effective_mime = media_type or res_mime
-                encoded = _encode_md_link_path(filename)
                 self._ensure_newline()
-                if effective_mime.startswith("image/") or Path(filename).suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS:
-                    self._emit(f"![{filename}]({encoded})\n")
-                else:
-                    self._emit(f"[{filename}]({encoded})\n")
+                self._emit(f"Attachment: {filename}\n")
             return
 
         if tag == "table":
@@ -1279,43 +1301,22 @@ class _ENMLToMarkdownParser(HTMLParser):
         if self._skip_depth > 0:
             return
 
-        if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p"):
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
             self._ensure_blank_line()
             return
 
         if tag == "div":
             if self._codeblock_div_depth > 0:
-                self._ensure_newline()
-                self._emit("```\n\n")
+                self._ensure_blank_line()
                 self._codeblock_div_depth -= 1
                 self._in_pre = self._codeblock_div_depth > 0
                 return
             self._ensure_newline()
             return
 
-        if tag in ("b", "strong"):
-            self._emit("**")
-            return
-
-        if tag in ("i", "em"):
-            self._emit("*")
-            return
-
         if tag == "pre":
-            self._ensure_newline()
-            self._emit("```\n\n")
-            self._in_pre = False
-            return
-
-        if tag == "code":
-            if self._in_code:
-                self._emit("`")
-                self._in_code = False
-            return
-
-        if tag == "blockquote":
-            self._blockquote_depth = max(0, self._blockquote_depth - 1)
             self._ensure_blank_line()
+            self._in_pre = False
             return
 
         if tag in ("ul", "ol"):
@@ -1340,8 +1341,10 @@ class _ENMLToMarkdownParser(HTMLParser):
                 if lower_href.startswith(("javascript:", "vbscript:", "data:")):
                     safe_href = ""
                 if safe_href:
-                    display = label or safe_href
-                    self._emit(f"[{display}]({safe_href})")
+                    if label and label != safe_href:
+                        self._emit(f"{label} ({safe_href})")
+                    else:
+                        self._emit(safe_href)
                 elif label:
                     self._emit(label)
             return
@@ -1349,7 +1352,6 @@ class _ENMLToMarkdownParser(HTMLParser):
         if tag in ("td", "th"):
             if self._current_cell is not None and self._current_row is not None:
                 cell_text = _WHITESPACE_RE.sub(" ", "".join(self._current_cell)).strip()
-                cell_text = cell_text.replace("|", "\\|")
                 self._current_row.append(cell_text)
                 self._current_cell = None
             return
@@ -1363,13 +1365,7 @@ class _ENMLToMarkdownParser(HTMLParser):
 
         if tag == "table":
             if self._table_rows:
-                cols = max(len(r) for r in self._table_rows)
-                lines: list[str] = []
-                for idx, row in enumerate(self._table_rows):
-                    padded = row + [""] * (cols - len(row))
-                    lines.append("| " + " | ".join(padded) + " |")
-                    if idx == 0:
-                        lines.append("| " + " | ".join(["---"] * cols) + " |")
+                lines = [" | ".join(row) for row in self._table_rows]
                 self._emit("\n".join(lines) + "\n\n")
                 self._table_rows = []
             return
@@ -1393,7 +1389,7 @@ class _ENMLToMarkdownParser(HTMLParser):
             self._li_started_content = True
         self._emit(normalized)
 
-    def get_markdown(self) -> str:
+    def get_plain_text(self) -> str:
         raw = "".join(self._parts)
         lines = [line.rstrip() for line in raw.splitlines()]
         collapsed = "\n".join(lines)
@@ -1401,13 +1397,13 @@ class _ENMLToMarkdownParser(HTMLParser):
         return collapsed.strip()
 
 
-def _convert_enml_to_markdown(
+def _convert_enml_to_plain_text(
     enml_text: str,
     media_by_hash: dict[str, tuple[str, str]],
     *,
     source_name: str,
 ) -> tuple[str, set[str]]:
-    """Validate and convert an Evernote ENML ``<content>`` string to Markdown."""
+    """Validate and convert an Evernote ENML ``<content>`` string to plain text."""
     if not enml_text or not enml_text.strip():
         return "", set()
 
@@ -1423,10 +1419,10 @@ def _convert_enml_to_markdown(
             f"Unsafe XML in {source_name}: disallowed DOCTYPE declaration inside ENML."
         )
 
-    parser = _ENMLToMarkdownParser(media_by_hash)
+    parser = _ENMLToPlainTextParser(media_by_hash)
     parser.feed(cleaned)
     parser.close()
-    return parser.get_markdown(), parser.referenced_hashes
+    return parser.get_plain_text(), parser.referenced_hashes
 
 
 def import_enex(
@@ -1438,7 +1434,7 @@ def import_enex(
     dry_run: bool = True,
     allow_sensitive: bool = False,
 ) -> ImportReport:
-    """Import an Evernote ``.enex`` XML export into *vault_path*.
+    """Import an Evernote ``.enex`` XML export into *vault_path* as plain-text ``.txt`` notes.
 
     Defaults to ``dry_run=True`` (writes nothing). Any note flagged by
     :func:`refvault.privacy.scan_sensitive` is skipped unless
@@ -1531,11 +1527,11 @@ def import_enex(
             )
 
         # Tentatively preview destination filenames for note and resources so ENML
-        # <en-media> links point to the exact collision-resolved attachment names.
+        # <en-media> references point to the exact collision-resolved attachment names.
         preview_reserved = set(reserved)
         _allocate_dest_path(
             dest_dir,
-            f"{note_stem}.md",
+            f"{note_stem}.txt",
             preview_reserved,
             vault_root=vault_root,
             commit=True,
@@ -1554,7 +1550,7 @@ def import_enex(
             media_by_hash[res.md5_hex] = (res_dest.name, res.mime)
 
         enml_raw = note_el.findtext("content") or ""
-        body_md, referenced_hashes = _convert_enml_to_markdown(
+        body_plain, referenced_hashes = _convert_enml_to_plain_text(
             enml_raw,
             media_by_hash,
             source_name=source_file.name,
@@ -1565,37 +1561,30 @@ def import_enex(
             (res, dest) for res, dest in planned_res_paths if res.md5_hex not in referenced_hashes
         ]
         if unreferenced:
-            att_lines = ["## Attachments", ""]
-            for res, dest in unreferenced:
-                encoded = _encode_md_link_path(dest.name)
-                if res.mime.startswith("image/") or dest.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS:
-                    att_lines.append(f"- ![{dest.name}]({encoded})")
-                else:
-                    att_lines.append(f"- [{dest.name}]({encoded})")
+            att_lines = ["Attachments:"]
+            for _, dest in unreferenced:
+                att_lines.append(f"- {dest.name}")
             att_block = "\n".join(att_lines)
-            body_md = f"{body_md}\n\n{att_block}" if body_md else att_block
+            body_plain = f"{body_plain}\n\n{att_block}" if body_plain else att_block
 
-        summary = _extract_summary(body_md)
-        rendered_md = _render_markdown_document(
-            title=title,
+        rendered_txt = _render_plain_text_document(
+            body=body_plain,
             tags=tags,
-            updated=updated,
-            summary=summary,
-            body=body_md,
         )
 
-        # Privacy scan on full rendered Markdown, title/filename, and attachment names.
+        # Privacy scan on full rendered plain text, title/filename, and attachment names.
         scan_lists: list[list[SensitiveFinding]] = [
-            scan_sensitive(rendered_md, filename=f"{note_stem}.md"),
+            scan_sensitive(rendered_txt, filename=f"{note_stem}.txt"),
+            scan_sensitive(title),
         ]
-        for res, dest in planned_res_paths:
+        for _, dest in planned_res_paths:
             scan_lists.append(scan_sensitive("", filename=dest.name))
         findings = _merge_findings(*scan_lists)
         blocked = bool(findings) and not allow_sensitive
 
-        dest_md = _allocate_dest_path(
+        dest_txt = _allocate_dest_path(
             dest_dir,
-            f"{note_stem}.md",
+            f"{note_stem}.txt",
             reserved,
             vault_root=vault_root,
             commit=not blocked,
@@ -1638,8 +1627,8 @@ def import_enex(
                     )
                 )
         else:
-            dest_md.parent.mkdir(parents=True, exist_ok=True)
-            dest_md.write_text(rendered_md, encoding="utf-8")
+            dest_txt.parent.mkdir(parents=True, exist_ok=True)
+            dest_txt.write_text(rendered_txt, encoding="utf-8")
             for res, dest in final_res_paths:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(res.data)
@@ -1655,7 +1644,7 @@ def import_enex(
         items.append(
             ImportedItem(
                 source=f"{source_file.name}#note-{note_idx}",
-                dest_rel_path=dest_md.relative_to(vault_root).as_posix(),
+                dest_rel_path=dest_txt.relative_to(vault_root).as_posix(),
                 title=title,
                 folder=folder_name,
                 tags=tags,

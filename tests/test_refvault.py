@@ -13,8 +13,19 @@ from unittest import mock
 from refvault.cli import main
 from refvault.config import DEFAULT_DB_PATH, STARTER_FOLDERS, load_config
 from refvault.db import list_documents, open_db, search_documents
-from refvault.indexer import INDEX_FILENAME, README_FILENAME, index_vault, init_vault
-from refvault.parsers import parse_frontmatter
+from refvault.indexer import (
+    INDEX_FILENAME,
+    LEGACY_README_FILENAME,
+    README_FILENAME,
+    index_vault,
+    init_vault,
+)
+from refvault.parsers import (
+    extract_inline_tags,
+    parse_frontmatter,
+    parse_markdown,
+    parse_plain_text,
+)
 
 
 def _build_sample_pdf(text: str, title: str | None = None) -> bytes:
@@ -65,8 +76,45 @@ def _build_sample_pdf(text: str, title: str | None = None) -> bytes:
     return bytes(buf)
 
 
-class TestFrontmatterParser(unittest.TestCase):
-    def test_inline_and_multiline_frontmatter(self) -> None:
+class TestPlainTextAndLegacyParsers(unittest.TestCase):
+    def test_extract_inline_tags_rules_and_dedupe(self) -> None:
+        text = (
+            "#Home boiler notes (#boiler-service) [#UK_2026]\n"
+            "Ignore pure numbers #123 and #4567.\n"
+            "Ignore URL fragment https://example.com/manual#section-2 and foo#bar.\n"
+            "Ignore Markdown # Heading and ##sub.\n"
+            "Duplicate #HOME #Boiler-Service #maintenance\n"
+        )
+        self.assertEqual(
+            extract_inline_tags(text),
+            ("Home", "boiler-service", "UK_2026", "maintenance"),
+        )
+
+    def test_parse_plain_text_strips_bom_control_and_prefers_prose_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "Boiler Manual Notes.txt"
+            note.write_bytes(
+                "\ufeff#home #boiler\n\n\x00Service interval: every October.\x07\nCheck 1.5 bar.\n".encode(
+                    "utf-8"
+                )
+            )
+            parsed = parse_plain_text(note, "2026-12-29")
+            self.assertEqual(parsed.title, "Boiler Manual Notes")
+            self.assertEqual(parsed.tags, ("home", "boiler"))
+            self.assertEqual(parsed.updated, "2026-12-29")
+            self.assertEqual(parsed.summary, "Service interval: every October.")
+            self.assertEqual(parsed.fmt, ".txt")
+            self.assertNotIn("\ufeff", parsed.body)
+            self.assertNotIn("\x00", parsed.body)
+
+            # Fallback to first non-empty line if file contains only #tags
+            tag_only = Path(tmp) / "Tags Only.txt"
+            tag_only.write_text("#quick #capture\n", encoding="utf-8")
+            parsed_tags = parse_plain_text(tag_only, "2026-12-29")
+            self.assertEqual(parsed_tags.tags, ("quick", "capture"))
+            self.assertEqual(parsed_tags.summary, "#quick #capture")
+
+    def test_legacy_markdown_frontmatter_and_inline_tag_fallback(self) -> None:
         md = (
             "---\n"
             "title: Boiler Manual Notes\n"
@@ -83,6 +131,16 @@ class TestFrontmatterParser(unittest.TestCase):
         self.assertEqual(meta["tags"], ["home", "boiler", "maintenance"])
         self.assertEqual(meta["updated"], "2026-12-29")
         self.assertIn("Reset button", body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_no_fm_tags = Path(tmp) / "Legacy Inline.md"
+            legacy_no_fm_tags.write_text(
+                "# Legacy Note\n\nStill works with #legacy #compat inline tags.\n",
+                encoding="utf-8",
+            )
+            parsed = parse_markdown(legacy_no_fm_tags, "2026-12-29")
+            self.assertEqual(parsed.title, "Legacy Note")
+            self.assertEqual(parsed.tags, ("legacy", "compat"))
 
     def test_multiline_list_tags(self) -> None:
         md = (
@@ -114,26 +172,21 @@ class TestReferenceVaultPhase1(unittest.TestCase):
     def _populate_sample_vault(self) -> None:
         init_vault(self.vault_dir, self.db_path, config_path=self.config_path)
 
-        # Sample Markdown #1: full YAML frontmatter
-        (self.vault_dir / "Home" / "Boiler Manual Notes.md").write_text(
-            "---\n"
-            "title: Boiler Manual Notes\n"
-            "tags: [home, boiler, maintenance]\n"
-            "updated: 2026-12-29\n"
-            "summary: Service interval, reset steps, and engineer contact.\n"
-            "---\n\n"
-            "Annual inspection every October. Hold the reset dial for 5 seconds if pressure drops.\n",
+        # Sample .txt #1: headerless plain text with inline #tags
+        (self.vault_dir / "Home" / "Boiler Manual Notes.txt").write_text(
+            "Service interval, reset steps, and engineer contact.\n\n"
+            "Annual inspection every October. Hold the reset dial for 5 seconds if pressure drops.\n\n"
+            "#home #boiler #maintenance\n",
             encoding="utf-8",
         )
 
-        # Sample Markdown #2: no frontmatter, fallback to # heading and first prose line
-        (self.vault_dir / "Travel" / "Eurostar Packing Checklist.md").write_text(
-            "# Eurostar Packing Checklist\n\n"
+        # Sample .txt #2: plain text without tags
+        (self.vault_dir / "Travel" / "Eurostar Packing Checklist.txt").write_text(
             "Remember UK-to-EU plug adapter, boarding pass, and refillable water bottle.\n",
             encoding="utf-8",
         )
 
-        # Sample Markdown #3: pipe character in summary to verify Markdown table escaping
+        # Sample legacy .md #3: backward-compatible read/index with pipe escaping
         (self.vault_dir / "Taxes" / "HMRC Deadlines.md").write_text(
             "---\n"
             "title: HMRC | Key Dates\n"
@@ -155,13 +208,20 @@ class TestReferenceVaultPhase1(unittest.TestCase):
         # Hidden file that must be ignored
         (self.vault_dir / ".DS_Store").write_bytes(b"ignored")
 
-    def test_init_creates_structure_db_and_config(self) -> None:
+    def test_init_creates_structure_readme_txt_db_and_config(self) -> None:
         result = init_vault(self.vault_dir, self.db_path, config_path=self.config_path)
 
         self.assertEqual(result.created_folders, STARTER_FOLDERS)
         for folder in STARTER_FOLDERS:
             self.assertTrue((self.vault_dir / folder).is_dir())
-        self.assertTrue((self.vault_dir / README_FILENAME).is_file())
+        readme_path = self.vault_dir / README_FILENAME
+        self.assertEqual(README_FILENAME, "README.txt")
+        self.assertTrue(readme_path.is_file())
+        readme_text = readme_path.read_text(encoding="utf-8")
+        self.assertFalse(readme_text.startswith("---"))
+        self.assertIn("#guide", readme_text)
+        self.assertIn("#setup", readme_text)
+
         self.assertTrue((self.vault_dir / INDEX_FILENAME).is_file())
         self.assertTrue(self.db_path.is_file())
         self.assertEqual(result.warnings, ())
@@ -175,17 +235,24 @@ class TestReferenceVaultPhase1(unittest.TestCase):
         self.assertEqual(loaded.vault_path, self.vault_dir.resolve())
         self.assertEqual(loaded.db_path, self.db_path.resolve())
 
+    def test_init_skips_readme_txt_if_legacy_readme_md_exists(self) -> None:
+        self.vault_dir.mkdir(parents=True)
+        (self.vault_dir / LEGACY_README_FILENAME).write_text("# Legacy README\n", encoding="utf-8")
+        result = init_vault(self.vault_dir, self.db_path, write_config=False)
+        self.assertFalse(result.created_readme)
+        self.assertFalse((self.vault_dir / README_FILENAME).exists())
+
     def test_default_db_path_location(self) -> None:
         self.assertEqual(
             DEFAULT_DB_PATH,
             Path.home() / ".local" / "share" / "refvault" / "index.db",
         )
 
-    def test_index_markdown_and_pdf_with_fts5_search(self) -> None:
+    def test_index_txt_legacy_md_and_pdf_with_fts5_search(self) -> None:
         self._populate_sample_vault()
 
         stats = index_vault(self.vault_dir, self.db_path)
-        # README.md was indexed during init; 3 new .md + 1 new .pdf added now
+        # README.txt was indexed during init; 2 new .txt + 1 legacy .md + 1 new .pdf added now
         self.assertEqual(stats.added, 4)
         self.assertEqual(stats.updated, 0)
         self.assertEqual(stats.removed, 0)
@@ -196,11 +263,12 @@ class TestReferenceVaultPhase1(unittest.TestCase):
 
         conn = open_db(self.db_path)
         try:
-            # Verify FTS5 hits Markdown body
-            md_hits = search_documents(conn, "pressure")
-            self.assertEqual(len(md_hits), 1)
-            self.assertEqual(md_hits[0].title, "Boiler Manual Notes")
-            self.assertEqual(md_hits[0].folder, "Home")
+            # Verify FTS5 hits plain-text .txt body
+            txt_hits = search_documents(conn, "pressure")
+            self.assertEqual(len(txt_hits), 1)
+            self.assertEqual(txt_hits[0].title, "Boiler Manual Notes")
+            self.assertEqual(txt_hits[0].folder, "Home")
+            self.assertEqual(txt_hits[0].fmt, ".txt")
 
             # Verify FTS5 hits extracted PDF text
             pdf_hits = search_documents(conn, "WB992814")
@@ -209,10 +277,10 @@ class TestReferenceVaultPhase1(unittest.TestCase):
             self.assertEqual(pdf_hits[0].fmt, ".pdf")
             self.assertEqual(pdf_hits[0].rel_path, "Home/Boiler Warranty 2026.pdf")
 
-            # Verify tag & folder filtering
+            # Verify inline #tag & folder filtering on .txt note
             tag_hits = search_documents(conn, "boiler", folder="Home", tag="maintenance")
             self.assertEqual(len(tag_hits), 1)
-            self.assertEqual(tag_hits[0].rel_path, "Home/Boiler Manual Notes.md")
+            self.assertEqual(tag_hits[0].rel_path, "Home/Boiler Manual Notes.txt")
 
             # Verify _index.md itself is never self-indexed
             all_docs = list_documents(conn)
@@ -225,6 +293,7 @@ class TestReferenceVaultPhase1(unittest.TestCase):
         self.assertIn("| Title | Folder | Tags | Format | Updated | Summary |", index_text)
         self.assertIn("Boiler Manual Notes", index_text)
         self.assertIn("#home #boiler #maintenance", index_text)
+        self.assertIn(".txt", index_text)
         self.assertIn("Worcester Bosch Warranty", index_text)
         self.assertIn(".pdf", index_text)
         self.assertIn("HMRC \\| Key Dates", index_text)
@@ -254,8 +323,8 @@ class TestReferenceVaultPhase1(unittest.TestCase):
         self._populate_sample_vault()
         index_vault(self.vault_dir, self.db_path)
 
-        # Modify one Markdown file (bump size & mtime)
-        boiler_note = self.vault_dir / "Home" / "Boiler Manual Notes.md"
+        # Modify one .txt file (bump size & mtime)
+        boiler_note = self.vault_dir / "Home" / "Boiler Manual Notes.txt"
         boiler_note.write_text(
             boiler_note.read_text(encoding="utf-8") + "\nNew engineer phone: 020 7946 0011.\n",
             encoding="utf-8",
@@ -263,8 +332,8 @@ class TestReferenceVaultPhase1(unittest.TestCase):
         stat = boiler_note.stat()
         os.utime(boiler_note, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
 
-        # Delete another Markdown file
-        travel_note = self.vault_dir / "Travel" / "Eurostar Packing Checklist.md"
+        # Delete another .txt file
+        travel_note = self.vault_dir / "Travel" / "Eurostar Packing Checklist.txt"
         travel_note.unlink()
 
         stats = index_vault(self.vault_dir, self.db_path)
@@ -319,8 +388,8 @@ class TestReferenceVaultPhase1(unittest.TestCase):
         self.assertEqual(rc_init, 0)
         self.assertIn("Initialized Reference Vault", stdout.getvalue())
 
-        (self.vault_dir / "Personal IDs" / "Library Card.md").write_text(
-            "---\ntitle: Local Library Card\ntags: [membership]\n---\nCard ID: LIB-4242\n",
+        (self.vault_dir / "Personal IDs" / "Local Library Card.txt").write_text(
+            "Card ID: LIB-4242\n#membership\n",
             encoding="utf-8",
         )
 

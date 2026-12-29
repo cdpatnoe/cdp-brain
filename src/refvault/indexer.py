@@ -20,33 +20,26 @@ from refvault.db import (
 from refvault.parsers import SUPPORTED_EXTENSIONS, parse_file
 
 INDEX_FILENAME = "_index.md"
-README_FILENAME = "README.md"
+README_FILENAME = "README.txt"
+LEGACY_README_FILENAME = "README.md"
 
 _IGNORED_FILENAMES = frozenset({INDEX_FILENAME, "desktop.ini", "Thumbs.db", "Icon\r"})
 
-STARTER_README_CONTENT = """---
-title: Reference Vault Guide
-tags: [guide, setup]
-updated: {today}
-summary: Folder conventions and quick-start guide for Reference Vault.
----
+STARTER_README_CONTENT = """Reference Vault is a lightweight, offline-first Evernote replacement built on plain .txt notes, PDFs, and images in Google Drive — fast to search, zero database bloat, and minimal energy overhead.
 
-# Reference Vault
+Structure:
+- Personal IDs/ — Non-secret reference numbers, memberships, cards (keep highly sensitive government IDs and passwords in a dedicated password manager instead).
+- Travel/ — Loyalty numbers, itineraries, tickets, travel notes.
+- Home/ — Appliance manuals, paint codes, contractor notes, warranties.
+- Taxes/ — Yearly tax summaries, reference notes, accountant PDFs.
 
-A lightweight, cross-platform Evernote replacement built on plain files in Google Drive—fast to search, zero database bloat, and minimal energy overhead.
+Conventions:
+1. Filename is the title: use clear names like Boiler Manual Notes.txt or Boiler Manual 2025.pdf — never opaque UUIDs.
+2. Folder is the category, and the file modified date is the updated date — zero YAML headers needed.
+3. Optional inline tags: add #tags anywhere in a note for quick filtering.
+4. Single-read index: run vault index after adding or editing files to update the local SQLite FTS5 index and regenerate _index.md.
 
-## Structure
-
-- **Personal IDs/** — Non-secret reference numbers, memberships, cards (keep highly sensitive government IDs and passwords in a dedicated password manager instead).
-- **Travel/** — Loyalty numbers, itineraries, tickets, travel notes.
-- **Home/** — Appliance manuals, paint codes, contractor notes, warranties.
-- **Taxes/** — Yearly tax summaries, reference notes, accountant PDFs.
-
-## Conventions
-
-1. **Human-readable filenames:** Use clear titles like `Boiler Manual Notes.md` or `Boiler Manual 2025.pdf`—never opaque UUIDs.
-2. **Single-read index:** Run `vault index` after adding or editing files to update the local SQLite FTS5 index and regenerate `_index.md`.
-3. **Open formats:** Plain Markdown (`.md`) for notes and original `.pdf` files for documents—readable directly in Obsidian, VS Code, macOS Spotlight, and `ripgrep`.
+#guide #setup
 """
 
 
@@ -153,7 +146,7 @@ def init_vault(
     config_path: Path | None = None,
     write_config: bool = True,
 ) -> InitResult:
-    """Initialize starter folders, raw `.md` README/_index, FTS5 DB, and config.toml."""
+    """Initialize starter folders, headerless README.txt, _index.md, FTS5 DB, and config.toml."""
     vault_path = vault_path.expanduser().resolve()
     db_path = db_path.expanduser().resolve()
     warnings: list[str] = []
@@ -174,10 +167,10 @@ def init_vault(
             created_folders.append(folder_name)
 
     readme_path = vault_path / README_FILENAME
+    legacy_readme_path = vault_path / LEGACY_README_FILENAME
     created_readme = False
-    if not readme_path.exists():
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        readme_path.write_text(STARTER_README_CONTENT.format(today=today), encoding="utf-8")
+    if not readme_path.exists() and not legacy_readme_path.exists():
+        readme_path.write_text(STARTER_README_CONTENT, encoding="utf-8")
         created_readme = True
 
     conn = open_db(db_path)
@@ -208,7 +201,7 @@ def init_vault(
 
 
 def index_vault(vault_path: Path, db_path: Path, *, force: bool = False) -> IndexStats:
-    """Incrementally index Markdown notes, PDFs, and attachments into SQLite FTS5.
+    """Incrementally index plain-text notes, legacy Markdown, PDFs, and attachments into SQLite FTS5.
 
     Files whose ``(st_mtime_ns, st_size)`` fingerprint matches the existing DB row
     are skipped without re-reading or re-extracting PDF text unless ``force=True``.

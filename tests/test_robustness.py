@@ -215,7 +215,7 @@ class TestRobustnessCore(unittest.TestCase):
         (obsidian_dir / "template.md").write_text("# Obsidian Internal", encoding="utf-8")
 
         # One real note to verify normal indexing still runs
-        (self.vault_dir / "Home" / "Keep Me.md").write_text("# Keep Me\n\nReal note.\n", encoding="utf-8")
+        (self.vault_dir / "Home" / "Keep Me.txt").write_text("Real note.\n#keep\n", encoding="utf-8")
 
         stats = index_vault(self.vault_dir, self.db_path)
         self.assertEqual(stats.added, 1)
@@ -224,25 +224,30 @@ class TestRobustnessCore(unittest.TestCase):
         conn = open_db(self.db_path)
         try:
             paths = {doc.rel_path for doc in list_documents(conn)}
-            self.assertEqual(paths, {"README.md", "Home/Keep Me.md"})
+            self.assertEqual(paths, {"README.txt", "Home/Keep Me.txt"})
         finally:
             conn.close()
 
     # ------------------------------------------------------------------
     # 4. Zero-byte, binary garbage, BOM, unclosed frontmatter, colons
     # ------------------------------------------------------------------
-    def test_zero_byte_md_and_pdf(self) -> None:
+    def test_zero_byte_txt_md_and_pdf(self) -> None:
+        (self.vault_dir / "Home" / "Empty Text.txt").write_bytes(b"")
         (self.vault_dir / "Home" / "Empty Note.md").write_bytes(b"")
         (self.vault_dir / "Taxes" / "Empty Receipt.pdf").write_bytes(b"")
 
         stats = index_vault(self.vault_dir, self.db_path)
-        self.assertEqual(stats.added, 2)
+        self.assertEqual(stats.added, 3)
         self.assertEqual(len(stats.warnings), 1)
         self.assertIn("Empty Receipt.pdf", stats.warnings[0])
 
         conn = open_db(self.db_path)
         try:
             docs = {d.rel_path: d for d in list_documents(conn)}
+            self.assertIn("Home/Empty Text.txt", docs)
+            self.assertEqual(docs["Home/Empty Text.txt"].title, "Empty Text")
+            self.assertEqual(docs["Home/Empty Text.txt"].summary, "")
+
             self.assertIn("Home/Empty Note.md", docs)
             self.assertEqual(docs["Home/Empty Note.md"].title, "Empty Note")
             self.assertEqual(docs["Home/Empty Note.md"].summary, "")
@@ -253,16 +258,20 @@ class TestRobustnessCore(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_binary_garbage_in_markdown_file(self) -> None:
-        garbage = self.vault_dir / "Home" / "Corrupt Note.md"
-        garbage.write_bytes(b"\x00\xff\xfe\x80\x81\x01\x02not valid utf8\x00\x99\xaa")
+    def test_binary_garbage_in_text_and_markdown_files(self) -> None:
+        garbage_txt = self.vault_dir / "Home" / "Corrupt Text.txt"
+        garbage_txt.write_bytes(b"\x00\xff\xfe\x80\x81\x01\x02not valid utf8\x00\x99\xaa")
+        garbage_md = self.vault_dir / "Home" / "Corrupt Note.md"
+        garbage_md.write_bytes(b"\x00\xff\xfe\x80\x81\x01\x02not valid utf8\x00\x99\xaa")
 
         stats = index_vault(self.vault_dir, self.db_path)
-        self.assertEqual(stats.added, 1)
+        self.assertEqual(stats.added, 2)
 
         conn = open_db(self.db_path)
         try:
             docs = {d.rel_path: d for d in list_documents(conn)}
+            self.assertIn("Home/Corrupt Text.txt", docs)
+            self.assertEqual(docs["Home/Corrupt Text.txt"].title, "Corrupt Text")
             self.assertIn("Home/Corrupt Note.md", docs)
             self.assertEqual(docs["Home/Corrupt Note.md"].title, "Corrupt Note")
         finally:
@@ -270,11 +279,12 @@ class TestRobustnessCore(unittest.TestCase):
 
         # _index.md must remain valid UTF-8 text without embedded NUL bytes
         index_text = (self.vault_dir / INDEX_FILENAME).read_text(encoding="utf-8")
+        self.assertIn("Corrupt Text", index_text)
         self.assertIn("Corrupt Note", index_text)
         self.assertNotIn(
             "\x00",
             index_text,
-            "BUG: Raw NUL bytes from binary garbage in .md leaked into _index.md",
+            "BUG: Raw NUL bytes from binary garbage leaked into _index.md",
         )
 
     def test_utf8_bom_with_and_without_frontmatter(self) -> None:

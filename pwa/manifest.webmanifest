@@ -1,7 +1,7 @@
 {
   "name": "Reference Vault",
   "short_name": "RefVault",
-  "description": "Offline-first accessible personal reference vault for plain Markdown notes, PDFs, and optional Google Drive sync.",
+  "description": "Offline-first accessible personal reference vault for plain-text notes, PDFs, and optional Google Drive sync.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

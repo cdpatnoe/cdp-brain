@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>Reference Vault — Local Search &amp; Notes</title>
+  <title>Reference Vault — Local Search &amp; Plain-Text Notes</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
     <div class="header-inner">
       <div class="brand-group">
         <h1 id="vault-heading" class="vault-title">Reference Vault</h1>
-        <p id="vault-subtitle" class="vault-subtitle">Offline local search &amp; plain-file notes</p>
+        <p id="vault-subtitle" class="vault-subtitle">Offline local search &amp; plain-text notes</p>
       </div>
       <div class="header-actions">
         <button type="button" id="new-note-btn" class="btn btn-primary">New Note</button>
@@ -34,7 +34,7 @@
               name="q"
               type="search"
               autocomplete="off"
-              placeholder="Titles, tags, notes, or PDF text"
+              placeholder="Titles, #tags, notes, or PDF text"
             >
             <button type="submit" id="search-submit-btn" class="btn btn-primary">Search</button>
             <button type="button" id="clear-filters-btn" class="btn btn-secondary">Clear</button>
@@ -79,8 +79,8 @@
         <div id="reader-empty" class="reader-empty">
           <h2 class="pane-heading">Select a document</h2>
           <p>
-            Choose a Markdown note, PDF, or image from the document list to preview it here,
-            or select <strong>New Note</strong> to create a plain Markdown note.
+            Choose a plain-text note, PDF, or image from the document list to preview it here,
+            or select <strong>New Note</strong> to create a plain <code>.txt</code> note.
           </p>
         </div>
 
@@ -104,7 +104,7 @@
           </div>
 
           <div id="doc-read-view" class="doc-read-view">
-            <div id="doc-markdown-body" class="markdown-body"></div>
+            <div id="doc-text-body" class="plain-text-body" hidden></div>
 
             <div id="doc-pdf-view" class="pdf-view" hidden>
               <iframe
@@ -124,9 +124,9 @@
           <div id="doc-edit-view" class="doc-edit-view" hidden>
             <form id="edit-form" class="edit-form">
               <div class="field">
-                <label for="edit-textarea">Markdown content</label>
+                <label for="edit-textarea">Note text</label>
                 <p id="edit-hint" class="field-hint">
-                  Edit raw Markdown including YAML frontmatter. Saving updates the local file and refreshes SQLite FTS5.
+                  Edit plain text directly (add optional #tags anywhere). Saving updates the local file and refreshes SQLite FTS5.
                 </p>
                 <textarea
                   id="edit-textarea"
@@ -150,14 +150,14 @@
 
   <footer class="app-footer">
     <p>
-      Reference Vault — Local-only on <code>127.0.0.1</code> • Plain Markdown &amp; PDF files • Offline SQLite FTS5
+      Reference Vault — Local-only on <code>127.0.0.1</code> • Plain <code>.txt</code> &amp; PDF files • Offline SQLite FTS5
     </p>
   </footer>
 
-  <dialog id="new-note-dialog" class="modal-dialog" aria-labelledby="new-note-title">
+  <dialog id="new-note-dialog" class="modal-dialog" closedby="any" aria-labelledby="new-note-title">
     <div class="dialog-surface">
       <div class="dialog-header">
-        <h2 id="new-note-title" class="dialog-title">New Markdown Note</h2>
+        <h2 id="new-note-title" class="dialog-title">New Note</h2>
         <button type="button" id="close-new-note-btn" class="btn btn-secondary">Close</button>
       </div>
 
@@ -169,6 +169,7 @@
             name="title"
             type="text"
             required
+            autofocus
             autocomplete="off"
             placeholder="e.g. Boiler Service Checklist"
           >
@@ -182,34 +183,16 @@
         </div>
 
         <div class="field">
-          <label for="new-note-tags-input">Tags (comma-separated)</label>
-          <input
-            id="new-note-tags-input"
-            name="tags"
-            type="text"
-            autocomplete="off"
-            placeholder="e.g. home, maintenance"
-          >
-        </div>
-
-        <div class="field">
-          <label for="new-note-summary-input">Summary (optional)</label>
-          <input
-            id="new-note-summary-input"
-            name="summary"
-            type="text"
-            autocomplete="off"
-            placeholder="Short one-line summary for _index.md"
-          >
-        </div>
-
-        <div class="field">
-          <label for="new-note-body-input">Note body (Markdown)</label>
+          <label for="new-note-body-input">Notes</label>
+          <p id="new-note-body-hint" class="field-hint">
+            Plain text saved as a .txt file. Add optional inline #tags anywhere.
+          </p>
           <textarea
             id="new-note-body-input"
             name="body"
-            rows="6"
-            placeholder="Write your note in plain Markdown…"
+            rows="8"
+            aria-describedby="new-note-body-hint"
+            placeholder="Write your note in plain text… e.g. #home #maintenance"
           ></textarea>
         </div>
 

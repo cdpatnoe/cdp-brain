@@ -10,17 +10,17 @@
  *   `Reference Vault` folder ID and its descendants.
  * - Dirty local notes are scanned with `scanSensitive()` before upload; flagged
  *   notes are blocked unless `allowSensitive === true`.
- * - Markdown notes are uploaded as genuine raw `text/markdown` (`multipart/related`),
- *   never converted to Google Docs wrappers.
+ * - Plain-text `.txt` notes are uploaded as genuine raw `text/plain`
+ *   (`multipart/related`) so Google Drive never auto-converts them to Google
+ *   Docs wrappers. Legacy `.md` notes preserve `text/markdown`.
  */
 
 import {
-  extractFirstHeading,
   extractSummary,
-  parseFrontmatter,
+  getTitleFromRelPath,
+  parsePlainNote,
   renderIndexMarkdown,
-  serializeMarkdown,
-} from './markdown.js';
+} from './notes.js';
 import { extractPdfTextFromBuffer } from './pdfText.js';
 import { scanSensitive } from './privacy.js';
 import {
@@ -215,11 +215,6 @@ function getFileExtension(name) {
   const idx = name.lastIndexOf('.');
   if (idx <= 0) return '';
   return name.slice(idx).toLowerCase();
-}
-
-function getFileStem(name) {
-  const idx = name.lastIndexOf('.');
-  return idx <= 0 ? name : name.slice(0, idx);
 }
 
 function isIgnoredName(name) {
@@ -531,12 +526,17 @@ export async function syncWithGoogleDrive({
         continue;
       }
 
-      // Normalize legacy Google Docs wrappers (e.g. "Notes.md" or "Notes") to `.md`.
+      // Normalize legacy Google Docs wrappers to `.txt` when they lack a text extension.
       const normalizedName = isGoogleDoc
-        ? ext === '.md'
+        ? SUPPORTED_TEXT_EXTS.has(ext)
           ? name
-          : `${name}.md`
+          : `${name}.txt`
         : name;
+      const normalizedExt = isGoogleDoc
+        ? SUPPORTED_TEXT_EXTS.has(ext)
+          ? ext
+          : '.txt'
+        : ext;
       const relPath =
         folderPath === '/' ? normalizedName : `${folderPath}/${normalizedName}`;
 
@@ -547,7 +547,7 @@ export async function syncWithGoogleDrive({
         folder: folderPath,
         mimeType: entry.mimeType || '',
         isGoogleDoc,
-        ext: isGoogleDoc ? '.md' : ext,
+        ext: normalizedExt,
         modifiedTime: entry.modifiedTime || '',
         size: entry.size != null ? Number(entry.size) : null,
       });
@@ -590,59 +590,23 @@ export async function syncWithGoogleDrive({
       const mtimeMs = remote.modifiedTime ? Date.parse(remote.modifiedTime) || Date.now() : Date.now();
       const mtimeDate = formatIsoDate(remote.modifiedTime);
 
-      if (remote.ext === '.md') {
+      if (remote.ext === '.txt' || remote.ext === '.md') {
         const downloadUrl = remote.isGoogleDoc
-          ? `${DRIVE_API_BASE}/files/${encodeURIComponent(remote.id)}/export?mimeType=text%2Fmarkdown`
+          ? `${DRIVE_API_BASE}/files/${encodeURIComponent(remote.id)}/export?mimeType=text%2Fplain`
           : `${DRIVE_API_BASE}/files/${encodeURIComponent(remote.id)}?alt=media`;
         const rawText = await driveTextRequest(fetchImpl, token, downloadUrl);
-        const { meta, body } = parseFrontmatter(rawText);
-        const title = meta.title || extractFirstHeading(body) || getFileStem(remote.name);
-        const updated = meta.updated || mtimeDate;
-        const summary = meta.summary || extractSummary(body);
         const size = remote.size ?? encoder.encode(rawText).byteLength;
 
-        const saved = await putDocument({
-          relPath: remote.relPath,
+        const parsed = parsePlainNote(remote.relPath, rawText, mtimeMs, {
           folder: remote.folder,
-          title,
-          tags: meta.tags,
-          format: '.md',
-          updated,
-          summary,
-          body: body.trim(),
-          pdfText: '',
+          format: remote.ext,
           size,
-          mtimeMs,
           driveFileId: remote.id,
           driveModifiedTime: remote.modifiedTime,
           dirty: false,
           source: 'drive',
         });
-        localByPath.set(remote.relPath, saved);
-        pulled += 1;
-      } else if (remote.ext === '.txt') {
-        const downloadUrl = `${DRIVE_API_BASE}/files/${encodeURIComponent(remote.id)}?alt=media`;
-        const rawText = await driveTextRequest(fetchImpl, token, downloadUrl);
-        const body = rawText.trim();
-        const size = remote.size ?? encoder.encode(rawText).byteLength;
-
-        const saved = await putDocument({
-          relPath: remote.relPath,
-          folder: remote.folder,
-          title: getFileStem(remote.name),
-          tags: [],
-          format: '.txt',
-          updated: mtimeDate,
-          summary: extractSummary(body),
-          body,
-          pdfText: '',
-          size,
-          mtimeMs,
-          driveFileId: remote.id,
-          driveModifiedTime: remote.modifiedTime,
-          dirty: false,
-          source: 'drive',
-        });
+        const saved = await putDocument(parsed);
         localByPath.set(remote.relPath, saved);
         pulled += 1;
       } else if (remote.ext === '.pdf') {
@@ -655,7 +619,7 @@ export async function syncWithGoogleDrive({
         const saved = await putDocument({
           relPath: remote.relPath,
           folder: remote.folder,
-          title: getFileStem(remote.name),
+          title: getTitleFromRelPath(remote.relPath),
           tags: [],
           format: '.pdf',
           updated: mtimeDate,
@@ -681,7 +645,7 @@ export async function syncWithGoogleDrive({
         const saved = await putDocument({
           relPath: remote.relPath,
           folder: remote.folder,
-          title: getFileStem(remote.name),
+          title: getTitleFromRelPath(remote.relPath),
           tags: [],
           format: remote.ext,
           updated: mtimeDate,
@@ -711,21 +675,10 @@ export async function syncWithGoogleDrive({
 
   for (const doc of dirtyDocs) {
     const filename = doc.relPath.split('/').pop();
-    const ext = (doc.format || getFileExtension(filename) || '.md').toLowerCase();
+    const ext = (doc.format || getFileExtension(filename) || '.txt').toLowerCase();
 
-    if (ext === '.md' || ext === '.txt') {
-      const content =
-        ext === '.md'
-          ? serializeMarkdown(
-              {
-                title: doc.title,
-                tags: doc.tags,
-                updated: doc.updated,
-                summary: doc.summary,
-              },
-              doc.body
-            )
-          : doc.body;
+    if (ext === '.txt' || ext === '.md') {
+      const content = String(doc.body ?? '');
 
       const findings = scanSensitive(content, doc.relPath);
       if (findings.length > 0 && !allowSensitive) {
