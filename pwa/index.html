@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#1d4ed8" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0b1120" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="Offline-first personal brain for plain-text notes, PDFs, images, and optional Google Drive sync.">
+  <meta name="description" content="Offline-first personal brain for notes, PDFs, images, and Google Drive sync.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>cdp-brain — Offline Notes &amp; Search</title>
@@ -29,7 +29,7 @@
             <span id="connection-pill-text">Online • Local Vault</span>
           </span>
         </div>
-        <p id="vault-subtitle" class="vault-subtitle">Offline-first plain-text notes &amp; PDF search</p>
+        <p id="vault-subtitle" class="vault-subtitle">Offline-first personal brain — notes, PDFs &amp; images</p>
       </div>
       <div class="header-actions">
         <button type="button" id="sync-btn" class="btn btn-secondary" hidden>Sync</button>
@@ -77,6 +77,19 @@
             <option value="">All tags</option>
           </select>
         </div>
+        <div class="field field-fav-filter">
+          <button
+            type="button"
+            id="fav-filter-btn"
+            class="btn btn-secondary btn-fav-toggle"
+            aria-pressed="false"
+          >
+            <svg class="star-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M12 2.5l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.39 6.16 20.46l1.11-6.5-4.72-4.6 6.53-.95L12 2.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"></path>
+            </svg>
+            <span id="fav-filter-label">Favourites only</span>
+          </button>
+        </div>
       </div>
     </div>
   </nav>
@@ -104,6 +117,18 @@
             <div id="doc-meta" class="doc-meta" hidden></div>
           </div>
           <div id="reader-actions" class="reader-actions" hidden>
+            <button
+              type="button"
+              id="fav-btn"
+              class="btn btn-secondary btn-fav-toggle"
+              aria-pressed="false"
+              hidden
+            >
+              <svg class="star-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M12 2.5l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.39 6.16 20.46l1.11-6.5-4.72-4.6 6.53-.95L12 2.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"></path>
+              </svg>
+              <span id="fav-btn-label">Favourite</span>
+            </button>
             <button type="button" id="edit-btn" class="btn btn-secondary" hidden>Edit Note</button>
             <button type="button" id="rename-move-btn" class="btn btn-secondary" hidden>Move / Rename</button>
             <button type="button" id="download-note-btn" class="btn btn-secondary" hidden>Download .txt</button>
@@ -113,7 +138,7 @@
 
         <div id="reader-empty" class="reader-empty">
           <p>
-            Choose a plain-text note, PDF, or image from the document list to read it offline,
+            Choose a note, PDF, or image from the document list to view it offline,
             or select <strong>New Note</strong> to create a note or import local files.
           </p>
         </div>
@@ -180,6 +205,21 @@
           <div id="doc-edit-view" class="doc-edit-view" hidden>
             <form id="edit-form" class="edit-form">
               <div class="field">
+                <label for="edit-tags-input">Tags (optional)</label>
+                <p id="edit-tags-hint" class="field-hint">
+                  Comma-separated tags (e.g. <code>home, boiler</code>). Inline <code>#tags</code> in the note body are also detected automatically.
+                </p>
+                <input
+                  id="edit-tags-input"
+                  name="tags"
+                  type="text"
+                  autocomplete="off"
+                  aria-describedby="edit-tags-hint"
+                  placeholder="e.g. home, boiler, warranty"
+                >
+              </div>
+
+              <div class="field">
                 <label for="edit-textarea">Note content</label>
                 <p id="edit-hint" class="field-hint">
                   Plain text note. Add optional <code>#tags</code> anywhere (e.g. <code>#home #boiler</code>). Saving updates your local offline vault immediately.
@@ -219,7 +259,7 @@
   </main>
 
   <footer class="app-footer">
-    <p>cdp-brain PWA • v0.7.0 • Offline-First • Zero Backend</p>
+    <p>cdp-brain PWA • v0.8.0 • Offline-First • Zero Backend</p>
     <p class="footer-note">
       Keep passwords, recovery codes, and sensitive government IDs in a dedicated password manager.
     </p>
@@ -273,12 +313,27 @@
         </div>
 
         <div class="field">
+          <label for="new-note-tags-input">Tags (optional)</label>
+          <p id="new-note-tags-hint" class="field-hint">
+            Comma-separated tags (e.g. <code>home, boiler</code>). Inline <code>#tags</code> in your note are also added.
+          </p>
+          <input
+            id="new-note-tags-input"
+            name="tags"
+            type="text"
+            autocomplete="off"
+            aria-describedby="new-note-tags-hint"
+            placeholder="e.g. home, boiler, checklist"
+          >
+        </div>
+
+        <div class="field">
           <label for="new-note-body-input">Notes</label>
           <textarea
             id="new-note-body-input"
             name="body"
             rows="6"
-            placeholder="Write plain text. Add optional #tags anywhere, e.g. #home #boiler."
+            placeholder="Write plain text. Optional inline #tags (e.g. #home #boiler) are also recognized."
           ></textarea>
         </div>
 
@@ -334,7 +389,7 @@
       <section class="dialog-section" aria-labelledby="drive-sync-heading">
         <h3 id="drive-sync-heading" class="dialog-subheading">Google Drive Sync</h3>
         <p id="drive-status-text" class="field-hint">
-          Not connected. Your <code>.txt</code> notes stay offline on this device until you connect Google Drive.
+          Not connected. Syncs one <code>cdp-brain.json</code> file plus original PDFs/images in <code>cdp-brain/attachments/</code> on your Google Drive.
         </p>
         <p id="last-sync-text" class="field-hint" hidden></p>
 
@@ -357,7 +412,7 @@
           <div class="field">
             <label for="vault-folder-name-input">Drive vault folder name</label>
             <p id="vault-folder-hint" class="field-hint">
-              Default folder is <code>cdp-brain</code> (or set it to an existing Drive folder like <code>Reference Vault</code>). Notes sync as plain-text <code>.txt</code> files — Google Drive never converts <code>.txt</code> files to Google Docs.
+              Syncs one <code>cdp-brain.json</code> file plus original PDFs/images in <code>cdp-brain/attachments/</code> on your Google Drive.
             </p>
             <input
               id="vault-folder-name-input"
@@ -369,18 +424,13 @@
             >
           </div>
 
-          <label class="checkbox-label" for="sync-index-checkbox">
-            <input type="checkbox" id="sync-index-checkbox" checked>
-            <span>Keep _index.md updated on Drive</span>
-          </label>
-
           <div id="settings-error" class="inline-error" role="alert" hidden></div>
           <div id="settings-feedback" class="inline-info" hidden></div>
 
           <div id="sync-blocked-alert" class="privacy-alert" role="alert" hidden>
-            <p class="privacy-alert-title">Sensitive notes were skipped during Drive upload</p>
+            <p class="privacy-alert-title">Sensitive items were skipped during Drive upload</p>
             <p class="privacy-alert-desc">
-              These local notes matched privacy rules and remained local-only:
+              These local items matched privacy rules and remained local-only:
             </p>
             <ul id="sync-blocked-list" class="privacy-findings-list"></ul>
           </div>
@@ -480,7 +530,7 @@
       <section class="dialog-section dialog-divider" aria-labelledby="local-tools-heading">
         <h3 id="local-tools-heading" class="dialog-subheading">Local &amp; Offline Tools</h3>
         <p class="field-hint">
-          Manage your local browser vault offline, import <code>.txt</code> notes or PDFs, export plain files as <code>.zip</code>, create portable JSON backups, or download <code>_index.md</code>.
+          Manage your local browser vault offline, import notes, PDFs, or images, export plain files as <code>.zip</code>, create portable JSON backups, or download <code>_index.md</code>.
         </p>
         <div class="tools-actions">
           <div class="file-picker">
@@ -538,7 +588,7 @@
         <div class="field">
           <label for="move-note-title-input">Title</label>
           <p id="move-note-title-hint" class="field-hint">
-            Preserves the original file extension (such as <code>.txt</code> or <code>.pdf</code>) automatically.
+            Updates the display title without breaking links or attachments.
           </p>
           <input
             id="move-note-title-input"
@@ -577,6 +627,21 @@
           >
         </div>
 
+        <div class="field">
+          <label for="move-note-tags-input">Tags (optional)</label>
+          <p id="move-note-tags-hint" class="field-hint">
+            Comma-separated tags (e.g. <code>home, manuals</code>). Works for notes, PDFs, and images.
+          </p>
+          <input
+            id="move-note-tags-input"
+            name="tags"
+            type="text"
+            autocomplete="off"
+            aria-describedby="move-note-tags-hint"
+            placeholder="e.g. home, taxes, travel"
+          >
+        </div>
+
         <div id="move-note-error" class="inline-error" role="alert" hidden></div>
 
         <div class="form-actions">
@@ -601,10 +666,10 @@
         <div id="delete-drive-trash-wrap" class="delete-drive-option" hidden>
           <label class="checkbox-label" for="delete-drive-trash-checkbox">
             <input type="checkbox" id="delete-drive-trash-checkbox" checked>
-            <span>Also move to Google Drive Trash (prevents it from reappearing on next sync)</span>
+            <span>Also remove from Google Drive (moves attachments to Drive Trash and prevents reappearing on next sync)</span>
           </label>
           <p class="field-hint">
-            If you are offline or not signed in, the Drive Trash request is queued locally and applied on your next Sync.
+            When checked, deletion syncs via <code>cdp-brain.json</code> (and trashes Drive attachments) now or on your next Sync.
           </p>
         </div>
 

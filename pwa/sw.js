@@ -1,5 +1,5 @@
 /* cdp-brain Offline-First PWA Service Worker */
-const CACHE_NAME = "cdp-brain-pwa-v5";
+const CACHE_NAME = "cdp-brain-pwa-v6";
 const SHARE_INBOX_CACHE = "cdp-brain-share-inbox-v1";
 
 const APP_SHELL_ASSETS = [
@@ -11,7 +11,7 @@ const APP_SHELL_ASSETS = [
   "./icon-192.png",
   "./icon-512.png",
   "./js/app.js",
-  "./js/notes.js",
+  "./js/model.js",
   "./js/privacy.js",
   "./js/search.js",
   "./js/pdfText.js",

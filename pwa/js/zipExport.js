@@ -1,20 +1,23 @@
 /**
  * Zero-dependency pure-JS ZIP archive builder (STORE method 0 with standard
- * IEEE 802.3 CRC-32 and UTF-8 filename flag bit 11) and cdp-brain ZIP
- * exporter.
+ * IEEE 802.3 CRC-32 and UTF-8 filename flag bit 11) and portable plain-file
+ * ZIP exporter for cdp-brain JSON vaults.
  *
  * Produces standard PKZIP archives compatible with macOS Finder, Android Files,
  * Windows Explorer, and `readZipEntries()` in `notionImport.js`.
  */
 
-import { renderIndexMarkdown } from './notes.js';
 import {
-  getAllDocuments as defaultGetAllDocuments,
+  extractInlineTags,
+  renderIndexMarkdown,
+  stripControlChars,
+} from './model.js';
+import {
+  getAllItems as defaultGetAllItems,
   getBlob as defaultGetBlob,
 } from './storage.js';
 
 const textEncoder = new TextEncoder();
-const TEXT_EXTS = new Set(['.txt', '.md']);
 const UTF8_FLAG = 0x0800;
 
 // Precompute standard IEEE 802.3 / PKZIP CRC-32 lookup table.
@@ -79,6 +82,47 @@ function sanitizeZipEntryPath(rawPath) {
   return safe.join('/');
 }
 
+function sanitizeFilenameSegment(raw, fallback = 'Untitled') {
+  const cleaned = stripControlChars(String(raw ?? ''))
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+/, '');
+  return cleaned || fallback;
+}
+
+function allocateUniqueZipPath(folder, filename, usedPaths) {
+  const cleanFolder = !folder || folder === '/' ? '' : folder;
+  const dotIdx = filename.lastIndexOf('.');
+  const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+  const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+
+  let candidate = cleanFolder ? `${cleanFolder}/${filename}` : filename;
+  let counter = 2;
+  while (usedPaths.has(candidate.toLowerCase())) {
+    const numbered = `${stem}-${counter}${ext}`;
+    candidate = cleanFolder ? `${cleanFolder}/${numbered}` : numbered;
+    counter += 1;
+  }
+  usedPaths.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function formatNotePlainText(item) {
+  let body = String(item?.body ?? '');
+  const existingInline = new Set(extractInlineTags(body).map((t) => t.toLowerCase()));
+  const missingTags = (Array.isArray(item?.tags) ? item.tags : [])
+    .map((t) => String(t ?? '').replace(/^#+/, '').trim())
+    .filter((t) => t && !existingInline.has(t.toLowerCase()))
+    .map((t) => `#${t}`);
+
+  if (missingTags.length > 0) {
+    const trimmed = body.trimEnd();
+    body = trimmed ? `${trimmed}\n\n${missingTags.join(' ')}\n` : `${missingTags.join(' ')}\n`;
+  }
+  return body;
+}
+
 function toUint8Array(data) {
   if (data instanceof Uint8Array) {
     return data;
@@ -92,10 +136,22 @@ function toUint8Array(data) {
   return textEncoder.encode(String(data ?? ''));
 }
 
-function getExt(path) {
-  const name = String(path ?? '').split('/').pop() || '';
-  const idx = name.lastIndexOf('.');
-  return idx > 0 ? name.slice(idx).toLowerCase() : '';
+function compareItemsForExport(a, b) {
+  const folderA = a?.folder || '/';
+  const folderB = b?.folder || '/';
+  const rootA = folderA === '/' ? 0 : 1;
+  const rootB = folderB === '/' ? 0 : 1;
+  if (rootA !== rootB) return rootA - rootB;
+
+  const folderCmp = folderA.toLowerCase().localeCompare(folderB.toLowerCase());
+  if (folderCmp !== 0) return folderCmp;
+
+  const titleCmp = String(a?.title || '')
+    .toLowerCase()
+    .localeCompare(String(b?.title || '').toLowerCase());
+  if (titleCmp !== 0) return titleCmp;
+
+  return String(a?.id || '').localeCompare(String(b?.id || ''));
 }
 
 /**
@@ -201,49 +257,38 @@ export function buildZipArchive(entries = []) {
 }
 
 /**
- * Package every document in the vault (plain `.txt`/`.md` notes, binary `.pdf`
- * and image blobs, plus a fresh root `_index.md`) into a portable ZIP archive.
+ * Package every JSON vault item into a portable plain-file ZIP archive:
+ * - Each `note` becomes `<Folder>/<SafeTitle>.txt` (with inline `#tags` appended
+ *   when not already present in the body so zero metadata is lost).
+ * - Each `pdf` / `image` blob becomes `<Folder>/<fileName>`.
+ * - Includes a fresh root `_index.md` lookup table when `includeIndexMd === true`.
  *
  * @param {object} [options]
- * @param {() => Promise<Array<object>>} [options.getAllDocuments]
- * @param {(relPath: string) => Promise<Blob | Uint8Array | ArrayBuffer | null>} [options.getBlob]
+ * @param {() => Promise<Array<object>>} [options.getAllItems]
+ * @param {(id: string) => Promise<Blob | Uint8Array | ArrayBuffer | null>} [options.getBlob]
  * @param {boolean} [options.includeIndexMd=true]
  * @returns {Promise<{ bytes: Uint8Array, fileCount: number, filename: string }>}
  */
 export async function exportVaultAsZip({
-  getAllDocuments = defaultGetAllDocuments,
+  getAllItems = defaultGetAllItems,
   getBlob = defaultGetBlob,
   includeIndexMd = true,
 } = {}) {
-  const docs = (await getAllDocuments()) || [];
-  const sortedDocs = [...docs].sort((a, b) =>
-    String(a.relPath || '').toLowerCase().localeCompare(String(b.relPath || '').toLowerCase())
-  );
+  const items = (await getAllItems()) || [];
+  const sortedItems = [...items].sort(compareItemsForExport);
 
   const entries = [];
-  let hasIndexMd = false;
+  const usedPaths = new Set();
 
-  for (const doc of sortedDocs) {
-    if (!doc || typeof doc.relPath !== 'string' || !doc.relPath.trim()) {
-      continue;
-    }
-    const relPath = doc.relPath.trim();
-    if (relPath === '_index.md') {
-      hasIndexMd = true;
-    }
+  for (const item of sortedItems) {
+    if (!item || typeof item !== 'object') continue;
+    const folder = item.folder && item.folder !== '/' ? item.folder : '';
+    const mtimeMs = Date.parse(item.updatedAt || item.createdAt || '') || Date.now();
 
-    const ext = String(doc.format || getExt(relPath) || '.txt').toLowerCase();
-    if (TEXT_EXTS.has(ext)) {
-      entries.push({
-        path: relPath,
-        data: String(doc.body ?? ''),
-        mtimeMs: doc.mtimeMs,
-      });
-    } else {
-      const blob = await getBlob(relPath);
-      if (!blob) {
-        continue;
-      }
+    if (item.kind === 'pdf' || item.kind === 'image') {
+      const blob = await getBlob(item.id);
+      if (!blob) continue;
+
       let binaryBytes;
       if (blob instanceof Uint8Array) {
         binaryBytes = blob;
@@ -254,18 +299,33 @@ export async function exportVaultAsZip({
       } else {
         continue;
       }
+
+      const fallbackExt = item.kind === 'pdf' ? '.pdf' : '';
+      const rawFileName =
+        item.attachment?.fileName || `${sanitizeFilenameSegment(item.title)}${fallbackExt}`;
+      const safeFileName = sanitizeFilenameSegment(rawFileName, `attachment${fallbackExt}`);
+      const targetPath = allocateUniqueZipPath(folder, safeFileName, usedPaths);
+
       entries.push({
-        path: relPath,
+        path: targetPath,
         data: binaryBytes,
-        mtimeMs: doc.mtimeMs,
+        mtimeMs,
+      });
+    } else {
+      const safeTitle = sanitizeFilenameSegment(item.title, 'Untitled');
+      const targetPath = allocateUniqueZipPath(folder, `${safeTitle}.txt`, usedPaths);
+      entries.push({
+        path: targetPath,
+        data: formatNotePlainText(item),
+        mtimeMs,
       });
     }
   }
 
-  if (includeIndexMd && !hasIndexMd) {
+  if (includeIndexMd && !usedPaths.has('_index.md')) {
     entries.push({
       path: '_index.md',
-      data: renderIndexMarkdown(sortedDocs),
+      data: renderIndexMarkdown(sortedItems),
       mtimeMs: Date.now(),
     });
   }

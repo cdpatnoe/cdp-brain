@@ -1,6 +1,7 @@
 /**
- * Offline client-side BM25-inspired weighted full-text search across notes,
- * tags, folders, summaries, and extracted PDF text.
+ * Offline client-side BM25-inspired weighted full-text search across JSON
+ * vault items (notes, PDFs, images), tags, folders, summaries, favourites, and
+ * extracted PDF text.
  *
  * Zero external dependencies.
  */
@@ -16,7 +17,7 @@ const FIELD_WEIGHTS = {
   title: 6,
   tags: 4,
   summary: 3,
-  path: 2,
+  folder: 2,
   content: 1,
 };
 
@@ -93,7 +94,13 @@ export function normalizeQueryTerms(rawQuery) {
   return { phrases, terms };
 }
 
-function compareDocsDeterministically(a, b) {
+function compareItemsDeterministically(a, b, favouritesFirst = false) {
+  if (favouritesFirst) {
+    const favA = a.favourite ? 0 : 1;
+    const favB = b.favourite ? 0 : 1;
+    if (favA !== favB) return favA - favB;
+  }
+
   const folderA = a.folder || '/';
   const folderB = b.folder || '/';
   const rootA = folderA === '/' ? 0 : 1;
@@ -108,9 +115,7 @@ function compareDocsDeterministically(a, b) {
     .localeCompare(String(b.title || '').toLowerCase());
   if (titleCmp !== 0) return titleCmp;
 
-  return String(a.relPath || '')
-    .toLowerCase()
-    .localeCompare(String(b.relPath || '').toLowerCase());
+  return String(a.id || '').localeCompare(String(b.id || ''));
 }
 
 function cleanPlainText(text) {
@@ -127,8 +132,9 @@ function truncateText(text, maxLen = 150) {
   return text.slice(0, Math.max(1, maxLen - 1)).trimEnd() + '…';
 }
 
-function buildSnippet(doc, phrases, terms) {
-  const rawContent = [doc.body || '', doc.pdfText || ''].filter(Boolean).join('\n');
+function buildSnippet(item, phrases, terms) {
+  const extractedText = item?.attachment?.extractedText || '';
+  const rawContent = [item?.body || '', extractedText].filter(Boolean).join('\n');
   const plainContent = cleanPlainText(rawContent);
   const needles = [...phrases, ...terms].filter(Boolean);
 
@@ -153,11 +159,14 @@ function buildSnippet(doc, phrases, terms) {
     }
   }
 
-  if (doc.summary) {
-    return truncateText(cleanPlainText(doc.summary), 150);
+  if (item?.summary) {
+    return truncateText(cleanPlainText(item.summary), 150);
   }
   if (plainContent) {
     return truncateText(plainContent, 150);
+  }
+  if (item?.attachment?.fileName) {
+    return truncateText(cleanPlainText(item.attachment.fileName), 150);
   }
   return '';
 }
@@ -199,39 +208,49 @@ function countPhraseMatches(joined, phrase) {
 }
 
 /**
- * Search and filter vault documents offline using BM25-inspired weighted
- * scoring across title (6x), tags (4x), summary (3x), folder/relPath (2x),
- * and body/pdfText (1x).
+ * Search and filter JSON vault items offline using BM25-inspired weighted
+ * scoring across title (6x), tags (4x), summary (3x), folder (2x), and
+ * body / attachment.extractedText / attachment.fileName (1x).
  *
- * When `query.trim()` is empty, returns filtered documents sorted
- * deterministically (root `/` first, then folder A–Z, then title A–Z).
+ * When `query.trim()` is empty, returns filtered items sorted deterministically
+ * (pinning `favourite: true` items first when `favouritesFirst === true`, then
+ * root `/` first, folder A–Z, title A–Z).
  *
- * @param {Array<object>} docs
+ * @param {Array<object>} items
  * @param {string} [query='']
- * @param {{ folder?: string, tag?: string, limit?: number }} [options={}]
- * @returns {Array<{ doc: object, score: number, snippet: string }>}
+ * @param {{ folder?: string, tag?: string, favouritesOnly?: boolean, favouritesFirst?: boolean, limit?: number }} [options={}]
+ * @returns {Array<{ item: object, score: number, snippet: string }>}
  */
-export function searchDocuments(docs, query = '', { folder = '', tag = '', limit = 50 } = {}) {
-  const list = Array.isArray(docs) ? docs : [];
+export function searchItems(
+  items,
+  query = '',
+  { folder = '', tag = '', favouritesOnly = false, favouritesFirst = true, limit = 100 } = {}
+) {
+  const list = Array.isArray(items) ? items : [];
   const normalizedFolder = typeof folder === 'string' ? folder.trim() : '';
   const normalizedTag =
     typeof tag === 'string' ? tag.trim().replace(/^#+/, '').toLowerCase() : '';
-  const maxResults = Math.max(1, Number(limit) || 50);
+  const onlyFavs = Boolean(favouritesOnly);
+  const pinFavs = Boolean(favouritesFirst);
+  const maxResults = Math.max(1, Number(limit) || 100);
 
-  // Filter by folder (preserving exact root '/' distinction) and tag.
-  const filtered = list.filter((doc) => {
-    if (!doc) return false;
+  // Filter by folder (preserving exact root '/' distinction), tag, and favouritesOnly.
+  const filtered = list.filter((item) => {
+    if (!item) return false;
+    if (onlyFavs && !item.favourite) {
+      return false;
+    }
     if (normalizedFolder !== '') {
-      const docFolder = doc.folder || '/';
+      const itemFolder = item.folder || '/';
       if (normalizedFolder === '/') {
-        if (docFolder !== '/') return false;
-      } else if (docFolder.toLowerCase() !== normalizedFolder.toLowerCase()) {
+        if (itemFolder !== '/') return false;
+      } else if (itemFolder.toLowerCase() !== normalizedFolder.toLowerCase()) {
         return false;
       }
     }
     if (normalizedTag !== '') {
-      const docTags = Array.isArray(doc.tags) ? doc.tags : [];
-      const hasTag = docTags.some(
+      const itemTags = Array.isArray(item.tags) ? item.tags : [];
+      const hasTag = itemTags.some(
         (t) => String(t ?? '').trim().replace(/^#+/, '').toLowerCase() === normalizedTag
       );
       if (!hasTag) return false;
@@ -244,29 +263,37 @@ export function searchDocuments(docs, query = '', { folder = '', tag = '', limit
 
   if (!trimmedQuery || (phrases.length === 0 && terms.length === 0)) {
     return [...filtered]
-      .sort(compareDocsDeterministically)
+      .sort((a, b) => compareItemsDeterministically(a, b, pinFavs))
       .slice(0, maxResults)
-      .map((doc) => ({
-        doc,
+      .map((item) => ({
+        item,
         score: 0,
-        snippet: buildSnippet(doc, [], []),
+        snippet: buildSnippet(item, [], []),
       }));
   }
 
   // Prepare tokenized fields across filtered candidates.
-  const prepared = filtered.map((doc) => {
-    const titleField = prepareField(doc.title || '');
-    const tagsField = prepareField(Array.isArray(doc.tags) ? doc.tags.join(' ') : '');
-    const summaryField = prepareField(doc.summary || '');
-    const pathField = prepareField(`${doc.folder || ''} ${doc.relPath || ''}`);
-    const contentField = prepareField(`${doc.body || ''} ${doc.pdfText || ''}`);
+  const prepared = filtered.map((item) => {
+    const titleField = prepareField(item.title || '');
+    const tagsField = prepareField(Array.isArray(item.tags) ? item.tags.join(' ') : '');
+    const summaryField = prepareField(item.summary || '');
+    const folderField = prepareField(item.folder || '');
+    const contentText = [
+      item.body || '',
+      item.attachment?.extractedText || '',
+      item.attachment?.fileName || '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const contentField = prepareField(contentText);
+
     return {
-      doc,
+      item,
       fields: {
         title: titleField,
         tags: tagsField,
         summary: summaryField,
-        path: pathField,
+        folder: folderField,
         content: contentField,
       },
     };
@@ -277,8 +304,8 @@ export function searchDocuments(docs, query = '', { folder = '', tag = '', limit
   const avgLen = {};
   for (const fieldName of fieldNames) {
     let totalLen = 0;
-    for (const item of prepared) {
-      totalLen += item.fields[fieldName].length;
+    for (const entry of prepared) {
+      totalLen += entry.fields[fieldName].length;
     }
     avgLen[fieldName] = totalLen / N || 1;
   }
@@ -287,9 +314,9 @@ export function searchDocuments(docs, query = '', { folder = '', tag = '', limit
   const termDf = new Map();
   for (const term of terms) {
     let df = 0;
-    for (const item of prepared) {
+    for (const entry of prepared) {
       const matched = fieldNames.some(
-        (fn) => countTermMatches(item.fields[fn].tokens, term) > 0
+        (fn) => countTermMatches(entry.fields[fn].tokens, term) > 0
       );
       if (matched) df += 1;
     }
@@ -299,9 +326,9 @@ export function searchDocuments(docs, query = '', { folder = '', tag = '', limit
   const phraseDf = new Map();
   for (const phrase of phrases) {
     let df = 0;
-    for (const item of prepared) {
+    for (const entry of prepared) {
       const matched = fieldNames.some(
-        (fn) => countPhraseMatches(item.fields[fn].joined, phrase) > 0
+        (fn) => countPhraseMatches(entry.fields[fn].joined, phrase) > 0
       );
       if (matched) df += 1;
     }
@@ -310,7 +337,7 @@ export function searchDocuments(docs, query = '', { folder = '', tag = '', limit
 
   const scored = [];
 
-  for (const item of prepared) {
+  for (const entry of prepared) {
     let totalScore = 0;
     let allMatched = true;
 
@@ -320,9 +347,9 @@ export function searchDocuments(docs, query = '', { folder = '', tag = '', limit
       const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
 
       for (const fn of fieldNames) {
-        const tf = countPhraseMatches(item.fields[fn].joined, phrase);
+        const tf = countPhraseMatches(entry.fields[fn].joined, phrase);
         if (tf > 0) {
-          const dl = item.fields[fn].length || 1;
+          const dl = entry.fields[fn].length || 1;
           const bm25 =
             (tf * (BM25_K1 + 1)) /
             (tf + BM25_K1 * (1 - BM25_B + BM25_B * (dl / avgLen[fn])));
@@ -345,9 +372,9 @@ export function searchDocuments(docs, query = '', { folder = '', tag = '', limit
       const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
 
       for (const fn of fieldNames) {
-        const tf = countTermMatches(item.fields[fn].tokens, term);
+        const tf = countTermMatches(entry.fields[fn].tokens, term);
         if (tf > 0) {
-          const dl = item.fields[fn].length || 1;
+          const dl = entry.fields[fn].length || 1;
           const bm25 =
             (tf * (BM25_K1 + 1)) /
             (tf + BM25_K1 * (1 - BM25_B + BM25_B * (dl / avgLen[fn])));
@@ -365,15 +392,15 @@ export function searchDocuments(docs, query = '', { folder = '', tag = '', limit
     if (!allMatched || totalScore <= 0) continue;
 
     scored.push({
-      doc: item.doc,
+      item: entry.item,
       score: Number(totalScore.toFixed(6)),
-      snippet: buildSnippet(item.doc, phrases, terms),
+      snippet: buildSnippet(entry.item, phrases, terms),
     });
   }
 
   scored.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
-    return compareDocsDeterministically(a.doc, b.doc);
+    return compareItemsDeterministically(a.item, b.item, pinFavs);
   });
 
   return scored.slice(0, maxResults);

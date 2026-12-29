@@ -1,22 +1,22 @@
 /**
  * Client-only Notion export importer (.zip or unzipped folder) for cdp-brain PWA.
  *
- * Converts Notion Markdown + CSV exports into ultra-minimal headerless plain `.txt`
- * notes with inline `#tags`, copies original `.pdf` and image attachments beside
- * notes, strips Notion's trailing 32-hex UUID suffixes, and runs a mandatory
- * dry-run preview + `scanSensitive()` privacy gate before writing anything.
+ * Converts Notion Markdown + CSV exports into unified JSON `ItemRecord`s
+ * (notes, PDFs, and images), extracts embedded PDF text, strips Notion's
+ * trailing 32-hex UUID suffixes, and runs a mandatory dry-run preview +
+ * `scanSensitive()` privacy gate before writing anything.
  *
  * Zero external dependencies — uses native `DecompressionStream('deflate-raw')`
  * for standard ZIP files (including Notion's nested zip-inside-zip exports).
  */
 
 import {
+  createItem,
   extractInlineTags,
   extractSummary,
-  getTitleFromRelPath,
-  parsePlainNote,
+  normalizeTags,
   stripControlChars,
-} from './notes.js';
+} from './model.js';
 import { extractPdfTextFromBuffer } from './pdfText.js';
 import { scanSensitive } from './privacy.js';
 
@@ -62,12 +62,11 @@ export function stripNotionUuid(name) {
 }
 
 function sanitizeSegment(raw) {
-  const cleaned = stripControlChars(String(raw ?? ''))
+  return stripControlChars(String(raw ?? ''))
     .replace(/[\\/:*?"<>|]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^\.+/, '');
-  return cleaned;
 }
 
 function sanitizeFilenameWithExt(rawName, forceExt = '') {
@@ -84,6 +83,14 @@ function getExt(path) {
   const name = path.split('/').pop() || '';
   const dotIdx = name.lastIndexOf('.');
   return dotIdx > 0 ? name.slice(dotIdx).toLowerCase() : '';
+}
+
+function getTitleFromPath(relPath) {
+  const clean = stripControlChars(relPath).replace(/\\/g, '/').trim();
+  if (!clean) return 'Untitled';
+  const filename = clean.split('/').pop() || '';
+  const dotIdx = filename.lastIndexOf('.');
+  return (dotIdx > 0 ? filename.slice(0, dotIdx) : filename) || 'Untitled';
 }
 
 function normalizePosixPath(rawPath) {
@@ -132,7 +139,9 @@ function stripCommonTopFolder(entries) {
 
 async function inflateRawBytes(compressedBytes) {
   if (typeof globalThis.DecompressionStream !== 'function') {
-    throw new Error('This browser does not support built-in ZIP decompression. Unzip the export and use Import Notion Folder instead.');
+    throw new Error(
+      'This browser does not support built-in ZIP decompression. Unzip the export and use Import Notion Folder instead.'
+    );
   }
   const ds = new globalThis.DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
@@ -474,21 +483,38 @@ function allocateUniquePath(folder, filename, usedPaths) {
   return candidate;
 }
 
+function extractExistingPaths(existingItemsOrPaths) {
+  const used = new Set();
+  for (const entry of existingItemsOrPaths || []) {
+    if (typeof entry === 'string' && entry.trim()) {
+      used.add(entry.trim().toLowerCase());
+    } else if (entry && typeof entry === 'object') {
+      const folder = entry.folder && entry.folder !== '/' ? `${entry.folder}/` : '';
+      if (entry.kind === 'note' && entry.title) {
+        used.add(`${folder}${entry.title}.txt`.toLowerCase());
+      } else if (entry.attachment?.fileName) {
+        used.add(`${folder}${entry.attachment.fileName}`.toLowerCase());
+      }
+    }
+  }
+  return used;
+}
+
 /**
  * Build a safe dry-run Notion import plan (writes nothing to IndexedDB).
  *
  * @param {Array<{ path: string, bytes: Uint8Array, mtimeMs?: number }>} entries
- * @param {Iterable<string>} [existingPaths=[]]
+ * @param {Iterable<string | object>} [existingPaths=[]]
  * @returns {{
  *   notes: Array<{ sourcePath: string, destRelPath: string, folder: string, title: string, tags: string[], plainText: string, mtimeMs: number, sensitiveFindings: Array<object> }>,
- *   attachments: Array<{ sourcePath: string, destRelPath: string, folder: string, format: string, bytes: Uint8Array, mtimeMs: number, sensitiveFindings: Array<object> }>,
+ *   attachments: Array<{ sourcePath: string, destRelPath: string, folder: string, title: string, fileName: string, format: string, mimeType: string, kind: 'pdf' | 'image', bytes: Uint8Array, mtimeMs: number, sensitiveFindings: Array<object> }>,
  *   sensitiveNotes: Array<object>,
  *   skippedFiles: string[],
  *   warnings: string[]
  * }}
  */
 export function planNotionImport(entries, existingPaths = []) {
-  const usedPaths = new Set(Array.from(existingPaths, (p) => String(p).toLowerCase()));
+  const usedPaths = extractExistingPaths(existingPaths);
   const csvTagsByTitle = collectCsvTagsByTitle(entries);
 
   const rawAttachments = [];
@@ -522,6 +548,8 @@ export function planNotionImport(entries, existingPaths = []) {
     const cleanFile = sanitizeFilenameWithExt(rawFile);
     const destRelPath = allocateUniquePath(folder, cleanFile, usedPaths);
     const destFilename = destRelPath.split('/').pop();
+    const format = getExt(destRelPath);
+    const title = getTitleFromPath(destRelPath);
 
     attachmentNameMap.set(entry.path.toLowerCase(), destFilename);
     attachmentNameMap.set(rawFile.toLowerCase(), destFilename);
@@ -531,7 +559,11 @@ export function planNotionImport(entries, existingPaths = []) {
       sourcePath: entry.path,
       destRelPath,
       folder,
-      format: getExt(destRelPath),
+      title,
+      fileName: destFilename,
+      format,
+      mimeType: EXT_TO_MIME[format] || 'application/octet-stream',
+      kind: format === '.pdf' ? 'pdf' : 'image',
       bytes: entry.bytes,
       mtimeMs: entry.mtimeMs || Date.now(),
       sensitiveFindings,
@@ -548,27 +580,16 @@ export function planNotionImport(entries, existingPaths = []) {
     const folder = cleanFolderPath(rawDir);
     const cleanFile = sanitizeFilenameWithExt(rawFile, '.txt');
     const destRelPath = allocateUniquePath(folder, cleanFile, usedPaths);
-    const title = getTitleFromRelPath(destRelPath);
+    const title = getTitleFromPath(destRelPath);
 
     const rawText = textDecoder.decode(entry.bytes);
-    let plainText = notionMarkdownToPlainText(rawText, attachmentNameMap);
+    const plainText = notionMarkdownToPlainText(rawText, attachmentNameMap);
 
-    // Merge Notion CSV tags as inline `#tags` if not already present.
-    const existingTagsLower = new Set(extractInlineTags(plainText).map((t) => t.toLowerCase()));
+    // Combine inline `#tags` and Notion CSV tags into first-class normalized tags.
+    const inlineTags = extractInlineTags(plainText);
     const csvTags = csvTagsByTitle.get(title.toLowerCase()) || [];
-    const toAppend = [];
-    for (const tag of csvTags) {
-      const lower = tag.toLowerCase();
-      if (!existingTagsLower.has(lower)) {
-        existingTagsLower.add(lower);
-        toAppend.push(`#${tag}`);
-      }
-    }
-    if (toAppend.length > 0) {
-      plainText = plainText ? `${plainText}\n\n${toAppend.join(' ')}` : toAppend.join(' ');
-    }
+    const tags = normalizeTags([...inlineTags, ...csvTags]);
 
-    const tags = extractInlineTags(plainText);
     const sensitiveFindings = scanSensitive(plainText, destRelPath);
 
     const noteItem = {
@@ -597,15 +618,17 @@ export function planNotionImport(entries, existingPaths = []) {
 }
 
 /**
- * Apply a previously generated dry-run Notion import plan into storage.
+ * Apply a previously generated dry-run Notion import plan into JSON item storage.
  *
- * Sensitive notes are skipped by default unless `allowSensitive === true`.
+ * Writes unified JSON `ItemRecord`s via `putItem` and binary blobs keyed by
+ * `item.id` via `putBlob(item.id, blob)`. Sensitive items are skipped by default
+ * unless `allowSensitive === true`.
  *
  * @param {ReturnType<typeof planNotionImport>} plan
  * @param {object} deps
  * @param {boolean} [deps.allowSensitive=false]
- * @param {(doc: object) => Promise<object>} deps.putDocument
- * @param {(relPath: string, blob: Blob) => Promise<void>} deps.putBlob
+ * @param {(item: object) => Promise<object>} deps.putItem
+ * @param {(id: string, blob: Blob) => Promise<void>} deps.putBlob
  * @param {(buf: ArrayBuffer) => Promise<string>} [deps.extractPdfText=extractPdfTextFromBuffer]
  * @returns {Promise<{ importedNotes: number, importedAttachments: number, skippedSensitive: number, warnings: string[] }>}
  */
@@ -613,7 +636,7 @@ export async function applyNotionImportPlan(
   plan,
   {
     allowSensitive = false,
-    putDocument,
+    putItem,
     putBlob,
     extractPdfText = extractPdfTextFromBuffer,
   }
@@ -628,61 +651,79 @@ export async function applyNotionImportPlan(
       skippedSensitive += 1;
       continue;
     }
-    const doc = parsePlainNote(item.destRelPath, item.plainText, item.mtimeMs, {
+    const iso = new Date(item.mtimeMs || Date.now()).toISOString();
+    const record = createItem({
+      kind: 'note',
+      title: item.title,
+      folder: item.folder,
+      tags: item.tags,
+      favourite: false,
+      body: item.plainText,
+      summary: extractSummary(item.plainText),
+      attachment: null,
+      createdAt: iso,
+      updatedAt: iso,
       dirty: true,
       source: 'local',
     });
-    await putDocument(doc);
+    await putItem(record);
     importedNotes += 1;
   }
 
   for (const att of plan.attachments) {
-    let pdfText = '';
+    let extractedText = '';
     if (att.format === '.pdf') {
       try {
         const ab = att.bytes.buffer.slice(
           att.bytes.byteOffset,
           att.bytes.byteOffset + att.bytes.byteLength
         );
-        pdfText = await extractPdfText(ab);
+        extractedText = await extractPdfText(ab);
       } catch (err) {
         warnings.push(`Could not extract text from ${att.destRelPath}: ${err.message}`);
       }
     }
 
-    const pdfFindings = pdfText ? scanSensitive(pdfText, att.destRelPath) : att.sensitiveFindings;
+    const pdfFindings = extractedText
+      ? scanSensitive(extractedText, att.destRelPath)
+      : att.sensitiveFindings;
     if (pdfFindings.length > 0 && !allowSensitive) {
       skippedSensitive += 1;
       continue;
     }
 
-    const mimeType = EXT_TO_MIME[att.format] || 'application/octet-stream';
-    const blob = new Blob([att.bytes], { type: mimeType });
-    await putBlob(att.destRelPath, blob);
-
-    const updated = new Date(att.mtimeMs || Date.now()).toISOString().slice(0, 10);
+    const mimeType = att.mimeType || EXT_TO_MIME[att.format] || 'application/octet-stream';
+    const iso = new Date(att.mtimeMs || Date.now()).toISOString();
+    const fileName = att.fileName || att.destRelPath.split('/').pop() || 'attachment';
     const summary =
       att.format === '.pdf'
-        ? extractSummary(pdfText) || '(no embedded text)'
+        ? extractSummary(extractedText) || '(no embedded text)'
         : 'Image attachment';
 
-    await putDocument({
-      relPath: att.destRelPath,
+    const record = createItem({
+      kind: att.format === '.pdf' ? 'pdf' : 'image',
+      title: att.title || getTitleFromPath(att.destRelPath),
       folder: att.folder,
-      title: getTitleFromRelPath(att.destRelPath),
       tags: [],
-      format: att.format,
-      updated,
-      summary,
+      favourite: false,
       body: '',
-      pdfText,
-      size: att.bytes.byteLength,
-      mtimeMs: att.mtimeMs || Date.now(),
-      driveFileId: '',
-      driveModifiedTime: '',
+      summary,
+      attachment: {
+        fileName,
+        mimeType,
+        size: att.bytes.byteLength,
+        driveFileId: '',
+        extractedText,
+      },
+      createdAt: iso,
+      updatedAt: iso,
       dirty: true,
       source: 'local',
     });
+
+    const blob = new Blob([att.bytes], { type: mimeType });
+    await putBlob(record.id, blob);
+    await putItem(record);
     importedAttachments += 1;
   }
 

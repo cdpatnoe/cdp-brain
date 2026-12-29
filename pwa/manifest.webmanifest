@@ -1,7 +1,7 @@
 {
   "name": "cdp-brain",
   "short_name": "cdp-brain",
-  "description": "Offline-first personal brain for plain-text notes, PDFs, images, and optional Google Drive sync.",
+  "description": "Offline-first personal brain for notes, PDFs, images, and Google Drive sync.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

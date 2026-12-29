@@ -1,24 +1,26 @@
-/* cdp-brain Offline-First PWA — Accessible UI Controller, IndexedDB & Drive Sync */
+/* cdp-brain Offline-First PWA — Accessible UI Controller, Unified JSON Vault & Drive Sync */
 
 import {
+  DEFAULT_FOLDERS,
+  createItem,
+  extractInlineTags,
   extractSummary,
-  getTitleFromRelPath,
-  parsePlainNote,
+  normalizeTags,
   renderIndexMarkdown,
-} from "./notes.js";
+} from "./model.js";
 import { scanSensitive } from "./privacy.js";
-import { searchDocuments } from "./search.js";
+import { searchItems } from "./search.js";
 import { extractPdfTextFromBuffer } from "./pdfText.js";
 import {
-  getAllDocuments,
-  getDocument,
-  putDocument,
-  deleteDocument,
-  renameDocument,
-  putDeletion,
+  getAllItems,
+  getItem,
+  putItem,
+  deleteItem,
   getBlob,
   putBlob,
   deleteBlob,
+  toggleFavourite,
+  moveOrRenameItem,
   seedStarterVaultIfEmpty,
   loadSettings,
   saveSettings,
@@ -40,18 +42,22 @@ import {
 } from "./notionImport.js";
 import { exportVaultAsZip } from "./zipExport.js";
 
-const DEFAULT_FOLDERS = ["/", "Home", "Personal IDs", "Taxes", "Travel"];
+const ROOT_DEFAULT_FOLDERS = ["/", ...DEFAULT_FOLDERS.filter((f) => f && f !== "/")];
 const IMAGE_FORMATS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]);
 const TEXT_FORMATS = new Set([".txt", ".md", ".markdown"]);
 const SHARE_INBOX_CACHE = "cdp-brain-share-inbox-v1";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const STAR_PATH_D =
+  "M12 2.5l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.39 6.16 20.46l1.11-6.5-4.72-4.6 6.53-.95L12 2.5z";
 
 const state = {
-  docs: [],
+  items: [],
   results: [],
-  folders: [...DEFAULT_FOLDERS],
+  folders: [...ROOT_DEFAULT_FOLDERS],
   tags: [],
-  selectedPath: null,
-  currentDoc: null,
+  favouritesOnly: false,
+  selectedId: null,
+  currentItem: null,
   isEditing: false,
   isSyncing: false,
   pendingNotionPlan: null,
@@ -74,6 +80,7 @@ const els = {
   clearFiltersBtn: document.getElementById("clear-filters-btn"),
   folderFilter: document.getElementById("folder-filter"),
   tagFilter: document.getElementById("tag-filter"),
+  favFilterBtn: document.getElementById("fav-filter-btn"),
   liveStatus: document.getElementById("live-status"),
   docCount: document.getElementById("doc-count"),
   docList: document.getElementById("doc-list"),
@@ -81,6 +88,8 @@ const els = {
   readerHeading: document.getElementById("reader-heading"),
   docMeta: document.getElementById("doc-meta"),
   readerActions: document.getElementById("reader-actions"),
+  favBtn: document.getElementById("fav-btn"),
+  favBtnLabel: document.getElementById("fav-btn-label"),
   editBtn: document.getElementById("edit-btn"),
   renameMoveBtn: document.getElementById("rename-move-btn"),
   downloadNoteBtn: document.getElementById("download-note-btn"),
@@ -103,6 +112,7 @@ const els = {
   docImageCaption: document.getElementById("doc-image-caption"),
   docEditView: document.getElementById("doc-edit-view"),
   editForm: document.getElementById("edit-form"),
+  editTagsInput: document.getElementById("edit-tags-input"),
   editTextarea: document.getElementById("edit-textarea"),
   editPrivacyAlert: document.getElementById("edit-privacy-alert"),
   editPrivacyList: document.getElementById("edit-privacy-list"),
@@ -118,6 +128,7 @@ const els = {
   newNoteTitleInput: document.getElementById("new-note-title-input"),
   newNoteFolderSelect: document.getElementById("new-note-folder-select"),
   newNoteNewFolderInput: document.getElementById("new-note-new-folder-input"),
+  newNoteTagsInput: document.getElementById("new-note-tags-input"),
   newNoteBodyInput: document.getElementById("new-note-body-input"),
   newNotePrivacyAlert: document.getElementById("new-note-privacy-alert"),
   newNotePrivacyList: document.getElementById("new-note-privacy-list"),
@@ -133,7 +144,6 @@ const els = {
   settingsForm: document.getElementById("settings-form"),
   googleClientIdInput: document.getElementById("google-client-id-input"),
   vaultFolderNameInput: document.getElementById("vault-folder-name-input"),
-  syncIndexCheckbox: document.getElementById("sync-index-checkbox"),
   settingsError: document.getElementById("settings-error"),
   settingsFeedback: document.getElementById("settings-feedback"),
   syncBlockedAlert: document.getElementById("sync-blocked-alert"),
@@ -169,6 +179,7 @@ const els = {
   moveNoteTitleInput: document.getElementById("move-note-title-input"),
   moveNoteFolderSelect: document.getElementById("move-note-folder-select"),
   moveNoteNewFolderInput: document.getElementById("move-note-new-folder-input"),
+  moveNoteTagsInput: document.getElementById("move-note-tags-input"),
   moveNoteError: document.getElementById("move-note-error"),
   saveMoveNoteBtn: document.getElementById("save-move-note-btn"),
   // Delete dialog
@@ -221,29 +232,40 @@ function todayIsoDate() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function normalizeFormat(docOrPath) {
-  if (typeof docOrPath === "string") {
-    const idx = docOrPath.lastIndexOf(".");
-    return idx >= 0 ? docOrPath.slice(idx).toLowerCase() : "";
-  }
-  const raw = (docOrPath?.format || "").toLowerCase().trim();
-  if (raw) {
-    return raw.startsWith(".") ? raw : `.${raw}`;
-  }
-  return normalizeFormat(docOrPath?.relPath || "");
+function formatShortDate(isoString) {
+  const raw = String(isoString || "").trim();
+  if (!raw) return "";
+  return raw.length >= 10 ? raw.slice(0, 10) : raw;
 }
 
-function isEditableDoc(doc) {
-  const fmt = normalizeFormat(doc);
-  return TEXT_FORMATS.has(fmt);
+function getFileExtension(name) {
+  const raw = String(name || "");
+  const idx = raw.lastIndexOf(".");
+  return idx >= 0 ? raw.slice(idx).toLowerCase() : "";
 }
 
-function isPdfDoc(doc) {
-  return normalizeFormat(doc) === ".pdf";
+function titleFromFilename(name) {
+  const base = String(name || "").split("/").pop() || "";
+  const stripped = base.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  return stripped || "Untitled";
 }
 
-function isImageDoc(doc) {
-  return IMAGE_FORMATS.has(normalizeFormat(doc));
+function isNoteItem(item) {
+  return !item?.kind || item.kind === "note";
+}
+
+function isPdfItem(item) {
+  return item?.kind === "pdf";
+}
+
+function isImageItem(item) {
+  return item?.kind === "image";
+}
+
+function getItemKindLabel(item) {
+  if (isPdfItem(item)) return "PDF";
+  if (isImageItem(item)) return "Image";
+  return "Note";
 }
 
 function sanitizeFilename(title, suffix = ".txt") {
@@ -259,22 +281,6 @@ function sanitizeFilename(title, suffix = ".txt") {
     return stem;
   }
   return `${stem}${safeSuffix}`;
-}
-
-function buildUniqueRelPath(folder, filename, existingPaths) {
-  const cleanFolder = !folder || folder === "/" ? "" : folder.replace(/^\/+|\/+$/g, "");
-  const dotIdx = filename.lastIndexOf(".");
-  const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
-  const ext = dotIdx > 0 ? filename.slice(dotIdx) : "";
-
-  let candidate = cleanFolder ? `${cleanFolder}/${filename}` : filename;
-  let counter = 2;
-  while (existingPaths.has(candidate)) {
-    const numbered = `${stem}-${counter}${ext}`;
-    candidate = cleanFolder ? `${cleanFolder}/${numbered}` : numbered;
-    counter += 1;
-  }
-  return candidate;
 }
 
 function normalizeCustomFolderPath(raw) {
@@ -308,11 +314,54 @@ function rememberCustomFolder(folder) {
     ? state.settings.customFolders
     : [];
   const nextSet = new Set(current);
-  if (!DEFAULT_FOLDERS.includes(folder)) {
+  if (!ROOT_DEFAULT_FOLDERS.includes(folder)) {
     nextSet.add(folder);
   }
   const customFolders = Array.from(nextSet).sort((a, b) => a.localeCompare(b));
   state.settings = saveSettings({ customFolders }) || { ...state.settings, customFolders };
+}
+
+function mergeTags(explicitRaw, bodyText = "") {
+  const explicit = normalizeTags(explicitRaw);
+  const inline = extractInlineTags(bodyText);
+  return normalizeTags([...explicit, ...inline]);
+}
+
+function formatNoteForTxtDownload(item) {
+  const body = String(item?.body || "");
+  const tags = Array.isArray(item?.tags) ? item.tags : [];
+  if (tags.length === 0) return body;
+  const inlineLower = new Set(extractInlineTags(body).map((t) => t.toLowerCase()));
+  const missing = tags.filter((t) => t && !inlineLower.has(t.toLowerCase()));
+  if (missing.length === 0) return body;
+  const tagLine = missing.map((t) => `#${t}`).join(" ");
+  return body ? `${body}\n\n${tagLine}` : tagLine;
+}
+
+function createStarSvg(size = 13, filled = true) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "star-icon");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", STAR_PATH_D);
+  path.setAttribute("fill", filled ? "currentColor" : "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "2");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(path);
+  return svg;
+}
+
+function createFavouriteBadge() {
+  const badge = document.createElement("span");
+  badge.className = "meta-badge meta-badge-fav";
+  badge.appendChild(createStarSvg(13, true));
+  badge.appendChild(document.createTextNode("Favourite"));
+  return badge;
 }
 
 function revokeActiveObjectUrls() {
@@ -433,11 +482,11 @@ function updateConnectionStatus() {
 
   if (connected) {
     els.driveStatusText.textContent = online
-      ? "Connected to Google Drive. Select Sync Now to pull updates and push local .txt notes."
+      ? "Connected to Google Drive. Syncs one cdp-brain.json file plus original PDFs/images in cdp-brain/attachments/."
       : "Connected to Google Drive (currently offline). Changes are queued locally until you reconnect.";
   } else {
     els.driveStatusText.textContent =
-      "Not connected. Your .txt notes stay offline on this device until you connect Google Drive.";
+      "Not connected. Syncs one cdp-brain.json file plus original PDFs/images in cdp-brain/attachments/ on your Google Drive.";
   }
 
   const lastSyncAt = state.settings?.lastSyncAt;
@@ -462,10 +511,22 @@ function updateOriginGuide() {
   }
 }
 
-// ---- Filters, Folders & Tags ----
+// ---- Filters, Folders, Tags & Favourites ----
+
+function syncFavFilterButton() {
+  if (!els.favFilterBtn) return;
+  els.favFilterBtn.setAttribute("aria-pressed", state.favouritesOnly ? "true" : "false");
+}
+
+function syncFavButton(item) {
+  if (!els.favBtn || !els.favBtnLabel) return;
+  const isFav = Boolean(item?.favourite);
+  els.favBtn.setAttribute("aria-pressed", isFav ? "true" : "false");
+  els.favBtnLabel.textContent = isFav ? "Favourited" : "Favourite";
+}
 
 function rebuildMetadataLists() {
-  const folderSet = new Set(DEFAULT_FOLDERS);
+  const folderSet = new Set(ROOT_DEFAULT_FOLDERS);
   const tagSet = new Set();
 
   if (Array.isArray(state.settings?.customFolders)) {
@@ -476,11 +537,11 @@ function rebuildMetadataLists() {
     }
   }
 
-  for (const doc of state.docs) {
-    const folder = doc.folder || "/";
+  for (const item of state.items) {
+    const folder = item.folder || "/";
     folderSet.add(folder);
-    if (Array.isArray(doc.tags)) {
-      for (const tag of doc.tags) {
+    if (Array.isArray(item.tags)) {
+      for (const tag of item.tags) {
         if (tag) tagSet.add(tag);
       }
     }
@@ -492,11 +553,11 @@ function rebuildMetadataLists() {
   state.folders = ["/", ...nonRootFolders];
   state.tags = Array.from(tagSet).sort((a, b) => a.localeCompare(b));
 
-  const total = state.docs.length;
-  const dirtyCount = state.docs.filter((d) => d.dirty).length;
+  const total = state.items.length;
+  const dirtyCount = state.items.filter((i) => i.dirty).length;
   const unsyncedSuffix = dirtyCount > 0 ? ` • ${dirtyCount} unsynced` : "";
   els.vaultSubtitle.textContent =
-    `${total} offline ${total === 1 ? "document" : "documents"}${unsyncedSuffix} • Plain Text & PDF`;
+    `${total} offline ${total === 1 ? "item" : "items"}${unsyncedSuffix} • Notes, PDFs & images`;
 
   populateFilterSelects();
 }
@@ -564,15 +625,15 @@ function renderDocumentList() {
   els.docListEmpty.hidden = state.results.length > 0;
 
   for (const hit of state.results) {
-    const doc = hit.doc || hit;
-    const snippet = hit.snippet || doc.summary || "";
+    const item = hit.item || hit;
+    const snippet = hit.snippet || item.summary || "";
     const li = document.createElement("li");
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "doc-item-btn";
-    btn.dataset.path = doc.relPath;
+    btn.dataset.id = item.id;
 
-    const isSelected = state.selectedPath === doc.relPath;
+    const isSelected = state.selectedId === item.id;
     if (isSelected) {
       btn.setAttribute("aria-current", "true");
     }
@@ -582,8 +643,12 @@ function renderDocumentList() {
 
     const titleSpan = document.createElement("span");
     titleSpan.className = "doc-item-title";
-    titleSpan.textContent = doc.title || doc.relPath;
+    titleSpan.textContent = item.title || item.attachment?.fileName || "Untitled";
     titleRow.appendChild(titleSpan);
+
+    if (item.favourite) {
+      titleRow.appendChild(createFavouriteBadge());
+    }
 
     if (isSelected) {
       const flag = document.createElement("span");
@@ -592,7 +657,7 @@ function renderDocumentList() {
       titleRow.appendChild(flag);
     }
 
-    if (doc.dirty) {
+    if (item.dirty) {
       const unsyncedBadge = document.createElement("span");
       unsyncedBadge.className = "meta-badge meta-badge-unsynced";
       unsyncedBadge.textContent = "Unsynced";
@@ -606,23 +671,23 @@ function renderDocumentList() {
 
     const folderBadge = document.createElement("span");
     folderBadge.className = "meta-badge";
-    folderBadge.textContent = !doc.folder || doc.folder === "/" ? "Root" : doc.folder;
+    folderBadge.textContent = !item.folder || item.folder === "/" ? "Root" : item.folder;
     metaRow.appendChild(folderBadge);
 
-    const fmtBadge = document.createElement("span");
-    fmtBadge.className = "meta-badge";
-    const fmt = normalizeFormat(doc);
-    fmtBadge.textContent = fmt || "FILE";
-    metaRow.appendChild(fmtBadge);
+    const kindBadge = document.createElement("span");
+    kindBadge.className = "meta-badge";
+    kindBadge.textContent = getItemKindLabel(item);
+    metaRow.appendChild(kindBadge);
 
-    if (doc.updated) {
+    const updatedShort = formatShortDate(item.updatedAt);
+    if (updatedShort) {
       const dateSpan = document.createElement("span");
-      dateSpan.textContent = doc.updated;
+      dateSpan.textContent = updatedShort;
       metaRow.appendChild(dateSpan);
     }
 
-    if (Array.isArray(doc.tags) && doc.tags.length > 0) {
-      for (const tag of doc.tags.slice(0, 3)) {
+    if (Array.isArray(item.tags) && item.tags.length > 0) {
+      for (const tag of item.tags.slice(0, 3)) {
         const tagSpan = document.createElement("span");
         tagSpan.className = "meta-badge";
         tagSpan.textContent = `#${tag}`;
@@ -640,7 +705,7 @@ function renderDocumentList() {
     }
 
     btn.addEventListener("click", () => {
-      openDocument(doc.relPath, { announceOpen: true });
+      openItem(item.id, { announceOpen: true });
     });
 
     li.appendChild(btn);
@@ -662,34 +727,37 @@ function exitEditMode() {
   els.docReadView.hidden = false;
   clearInlineError(els.editError);
   resetEditPrivacyBanner();
-  if (state.currentDoc) {
+  if (state.currentItem) {
+    els.favBtn.hidden = false;
     els.renameMoveBtn.hidden = false;
-    if (isEditableDoc(state.currentDoc)) {
+    if (isNoteItem(state.currentItem)) {
       els.editBtn.hidden = false;
     }
   }
 }
 
 function enterEditMode() {
-  if (!state.currentDoc || !isEditableDoc(state.currentDoc)) return;
+  if (!state.currentItem || !isNoteItem(state.currentItem)) return;
   state.isEditing = true;
   clearInlineError(els.editError);
   resetEditPrivacyBanner();
 
-  const doc = state.currentDoc;
-  els.editTextarea.value = doc.body || "";
+  const item = state.currentItem;
+  els.editTagsInput.value = Array.isArray(item.tags) ? item.tags.join(", ") : "";
+  els.editTextarea.value = item.body || "";
   els.docReadView.hidden = true;
   els.docEditView.hidden = false;
+  els.favBtn.hidden = true;
   els.editBtn.hidden = true;
   els.renameMoveBtn.hidden = true;
   els.editTextarea.focus();
-  announce(`Editing ${doc.title}`);
+  announce(`Editing ${item.title}`);
 }
 
 function clearReaderView() {
   revokeActiveObjectUrls();
-  state.currentDoc = null;
-  state.selectedPath = null;
+  state.currentItem = null;
+  state.selectedId = null;
   exitEditMode();
 
   els.readerHeading.textContent = "Select a document";
@@ -697,14 +765,64 @@ function clearReaderView() {
   els.docMeta.textContent = "";
   els.docMeta.hidden = true;
   els.readerActions.hidden = true;
+  els.favBtn.hidden = true;
+  syncFavButton(null);
   els.readerEmpty.hidden = false;
   els.readerContent.hidden = true;
 }
 
-async function renderDocumentView(doc) {
+function renderReaderMeta(item) {
+  els.docMeta.textContent = "";
+
+  const folderBadge = document.createElement("span");
+  folderBadge.className = "meta-badge";
+  folderBadge.textContent = !item.folder || item.folder === "/" ? "Vault root (/)" : item.folder;
+  els.docMeta.appendChild(folderBadge);
+
+  const kindBadge = document.createElement("span");
+  kindBadge.className = "meta-badge";
+  kindBadge.textContent = getItemKindLabel(item);
+  els.docMeta.appendChild(kindBadge);
+
+  if (item.attachment?.fileName) {
+    const fileBadge = document.createElement("span");
+    fileBadge.className = "meta-badge";
+    fileBadge.textContent = item.attachment.fileName;
+    els.docMeta.appendChild(fileBadge);
+  }
+
+  if (item.favourite) {
+    els.docMeta.appendChild(createFavouriteBadge());
+  }
+
+  if (item.dirty) {
+    const dirtyBadge = document.createElement("span");
+    dirtyBadge.className = "meta-badge meta-badge-unsynced";
+    dirtyBadge.textContent = "Unsynced";
+    els.docMeta.appendChild(dirtyBadge);
+  }
+
+  const updatedShort = formatShortDate(item.updatedAt);
+  if (updatedShort) {
+    const updatedSpan = document.createElement("span");
+    updatedSpan.textContent = `Updated ${updatedShort}`;
+    els.docMeta.appendChild(updatedSpan);
+  }
+
+  if (Array.isArray(item.tags) && item.tags.length > 0) {
+    for (const tag of item.tags) {
+      const tagSpan = document.createElement("span");
+      tagSpan.className = "meta-badge";
+      tagSpan.textContent = `#${tag}`;
+      els.docMeta.appendChild(tagSpan);
+    }
+  }
+}
+
+async function renderItemView(item) {
   revokeActiveObjectUrls();
-  state.currentDoc = doc;
-  state.selectedPath = doc.relPath;
+  state.currentItem = item;
+  state.selectedId = item.id;
   exitEditMode();
 
   els.readerEmpty.hidden = true;
@@ -712,45 +830,12 @@ async function renderDocumentView(doc) {
   els.readerActions.hidden = false;
   els.docMeta.hidden = false;
 
-  const title = doc.title || getTitleFromRelPath(doc.relPath) || doc.relPath;
+  const title = item.title || item.attachment?.fileName || "Untitled";
   els.readerHeading.textContent = title;
   document.title = `${title} | cdp-brain`;
 
-  // Build metadata strip safely with DOM nodes
-  els.docMeta.textContent = "";
-
-  const pathBadge = document.createElement("span");
-  pathBadge.className = "meta-badge";
-  pathBadge.textContent = doc.relPath;
-  els.docMeta.appendChild(pathBadge);
-
-  const fmt = normalizeFormat(doc);
-  const fmtBadge = document.createElement("span");
-  fmtBadge.className = "meta-badge";
-  fmtBadge.textContent = fmt || "FILE";
-  els.docMeta.appendChild(fmtBadge);
-
-  if (doc.dirty) {
-    const dirtyBadge = document.createElement("span");
-    dirtyBadge.className = "meta-badge meta-badge-unsynced";
-    dirtyBadge.textContent = "Unsynced";
-    els.docMeta.appendChild(dirtyBadge);
-  }
-
-  if (doc.updated) {
-    const updatedSpan = document.createElement("span");
-    updatedSpan.textContent = `Updated ${doc.updated}`;
-    els.docMeta.appendChild(updatedSpan);
-  }
-
-  if (Array.isArray(doc.tags) && doc.tags.length > 0) {
-    for (const tag of doc.tags) {
-      const tagSpan = document.createElement("span");
-      tagSpan.className = "meta-badge";
-      tagSpan.textContent = `#${tag}`;
-      els.docMeta.appendChild(tagSpan);
-    }
-  }
+  renderReaderMeta(item);
+  syncFavButton(item);
 
   // Reset all viewer panes
   els.docTextBody.hidden = true;
@@ -767,24 +852,24 @@ async function renderDocumentView(doc) {
   els.docImage.alt = "";
   els.docImageCaption.textContent = "";
 
-  const editable = isEditableDoc(doc);
+  const editable = isNoteItem(item);
+  els.favBtn.hidden = false;
   els.editBtn.hidden = !editable;
   els.renameMoveBtn.hidden = false;
   els.downloadNoteBtn.hidden = !editable;
   if (editable) {
-    const downloadExt = fmt === ".md" || fmt === ".markdown" ? fmt : ".txt";
-    els.downloadNoteBtn.textContent = `Download ${downloadExt}`;
+    els.downloadNoteBtn.textContent = "Download .txt";
   }
   els.deleteDocBtn.hidden = false;
 
   if (editable) {
     els.docTextBody.hidden = false;
-    els.docTextBody.textContent = doc.body || "";
-  } else if (isPdfDoc(doc)) {
+    els.docTextBody.textContent = item.body || "";
+  } else if (isPdfItem(item)) {
     els.docPdfView.hidden = false;
-    const rawBlob = await getBlob(doc.relPath).catch(() => null);
+    const rawBlob = await getBlob(item.id).catch(() => null);
     const pdfBlob = rawBlob instanceof Blob ? rawBlob : rawBlob?.blob || null;
-    const filename = doc.relPath.split("/").pop() || `${title}.pdf`;
+    const filename = item.attachment?.fileName || sanitizeFilename(title, ".pdf");
 
     if (pdfBlob) {
       const blobUrl = createTrackedObjectUrl(pdfBlob);
@@ -805,7 +890,7 @@ async function renderDocumentView(doc) {
       els.pdfBlobMissingNote.hidden = false;
     }
 
-    const extracted = (doc.pdfText || "").trim();
+    const extracted = String(item.attachment?.extractedText || "").trim();
     if (extracted) {
       els.pdfTextContent.textContent = extracted;
       els.pdfTextContent.hidden = false;
@@ -815,37 +900,37 @@ async function renderDocumentView(doc) {
       els.pdfTextContent.hidden = true;
       els.pdfTextEmpty.hidden = false;
     }
-  } else if (isImageDoc(doc)) {
+  } else if (isImageItem(item)) {
     els.docImageView.hidden = false;
-    const rawBlob = await getBlob(doc.relPath).catch(() => null);
+    const rawBlob = await getBlob(item.id).catch(() => null);
     const imgBlob = rawBlob instanceof Blob ? rawBlob : rawBlob?.blob || null;
-    const filename = doc.relPath.split("/").pop() || title;
+    const filename = item.attachment?.fileName || sanitizeFilename(title, ".png");
 
     if (imgBlob) {
       const blobUrl = createTrackedObjectUrl(imgBlob);
       els.docImage.src = blobUrl;
       els.docImage.alt = title;
-      els.docImageCaption.textContent = `${title} (${doc.relPath})`;
+      els.docImageCaption.textContent = `${title} (${filename})`;
       els.downloadImageLink.href = blobUrl;
       els.downloadImageLink.download = filename;
       els.downloadImageLink.hidden = false;
     } else {
       els.docImage.alt = `${title} (not cached locally)`;
-      els.docImageCaption.textContent = `${title} (${doc.relPath}) — image file not cached locally yet.`;
+      els.docImageCaption.textContent = `${title} (${filename}) — image file not cached locally yet.`;
       els.downloadImageLink.hidden = true;
     }
   } else {
     els.docTextBody.hidden = false;
-    els.docTextBody.textContent = doc.summary || "Preview is not available for this file format.";
+    els.docTextBody.textContent = item.summary || "Preview is not available for this item.";
   }
 
   renderDocumentList();
 }
 
-// ---- Vault Loading, Search & Document Operations ----
+// ---- Vault Loading, Search & Item Operations ----
 
 async function reloadVault({ announceResults = false, autoSelectFirst = false } = {}) {
-  state.docs = await getAllDocuments();
+  state.items = await getAllItems();
   rebuildMetadataLists();
   runSearch({ announceResults, autoSelectFirst });
 }
@@ -855,14 +940,24 @@ function runSearch({ announceResults = true, autoSelectFirst = false } = {}) {
   const folder = els.folderFilter.value;
   const tag = els.tagFilter.value;
 
-  state.results = searchDocuments(state.docs, q, { folder, tag, limit: 200 });
+  state.results = searchItems(state.items, q, {
+    folder,
+    tag,
+    favouritesOnly: state.favouritesOnly,
+    favouritesFirst: true,
+    limit: 200,
+  });
   renderDocumentList();
 
   if (announceResults) {
     const n = state.results.length;
-    const noun = n === 1 ? "document" : "documents";
-    if (q) {
+    const noun = n === 1 ? "item" : "items";
+    if (q && state.favouritesOnly) {
+      announce(`Showing ${n} favourite ${noun} for "${q}"`);
+    } else if (q) {
       announce(`Showing ${n} ${noun} for "${q}"`);
+    } else if (state.favouritesOnly) {
+      announce(`Showing ${n} favourite ${noun}`);
     } else if (folder || tag) {
       announce(`Filtered to ${n} ${noun}`);
     } else {
@@ -870,36 +965,68 @@ function runSearch({ announceResults = true, autoSelectFirst = false } = {}) {
     }
   }
 
-  if (autoSelectFirst && state.results.length > 0 && !state.selectedPath) {
-    const firstDoc = state.results[0].doc || state.results[0];
-    openDocument(firstDoc.relPath, { announceOpen: false });
+  if (autoSelectFirst && state.results.length > 0 && !state.selectedId) {
+    const firstItem = state.results[0].item || state.results[0];
+    openItem(firstItem.id, { announceOpen: false });
   }
 }
 
-async function openDocument(relPath, { announceOpen = true } = {}) {
+async function openItem(id, { announceOpen = true } = {}) {
   try {
-    const doc = (await getDocument(relPath)) || state.docs.find((d) => d.relPath === relPath);
-    if (!doc) {
-      announce(`Document not found: ${relPath}`);
+    const item = (await getItem(id)) || state.items.find((i) => i.id === id);
+    if (!item) {
+      announce("Item not found.");
       return;
     }
-    await renderDocumentView(doc);
+    await renderItemView(item);
     if (announceOpen) {
-      announce(`Opened ${doc.title || doc.relPath}`);
+      announce(`Opened ${item.title || item.attachment?.fileName || "Untitled"}`);
     }
   } catch (err) {
-    announce(`Failed to open document: ${err.message}`);
+    announce(`Failed to open item: ${err.message}`);
   }
+}
+
+async function handleToggleFavourite() {
+  if (!state.currentItem) return;
+  const id = state.currentItem.id;
+  els.favBtn.disabled = true;
+  try {
+    const updated = await toggleFavourite(id);
+    if (!updated) return;
+    state.currentItem = updated;
+    state.selectedId = updated.id;
+    await reloadVault({ announceResults: false });
+    renderReaderMeta(updated);
+    syncFavButton(updated);
+    renderDocumentList();
+    const label = updated.title || updated.attachment?.fileName || "item";
+    announce(
+      updated.favourite
+        ? `Added ${label} to favourites`
+        : `Removed ${label} from favourites`
+    );
+  } catch (err) {
+    announce(`Could not update favourite: ${err.message}`);
+  } finally {
+    els.favBtn.disabled = false;
+  }
+}
+
+function handleToggleFavFilter() {
+  state.favouritesOnly = !state.favouritesOnly;
+  syncFavFilterButton();
+  runSearch({ announceResults: true });
 }
 
 async function saveCurrentNote(event) {
   event.preventDefault();
-  if (!state.currentDoc) return;
+  if (!state.currentItem) return;
   clearInlineError(els.editError);
 
-  const doc = state.currentDoc;
+  const item = state.currentItem;
   const newText = els.editTextarea.value;
-  const findings = scanSensitive(newText, doc.relPath);
+  const findings = scanSensitive(newText, item.title);
   if (findings.length > 0 && !els.editPrivacyConfirm.checked) {
     renderPrivacyFindings(els.editPrivacyList, findings);
     els.editPrivacyAlert.hidden = false;
@@ -912,17 +1039,21 @@ async function saveCurrentNote(event) {
 
   els.saveNoteBtn.disabled = true;
   try {
-    const updatedDoc = parsePlainNote(doc.relPath, newText, Date.now(), {
-      driveFileId: doc.driveFileId || "",
-      driveModifiedTime: doc.driveModifiedTime || "",
+    const mergedTags = mergeTags(els.editTagsInput.value, newText);
+    const updatedItem = createItem({
+      ...item,
+      kind: "note",
+      body: newText,
+      tags: mergedTags,
+      summary: extractSummary(newText),
+      updatedAt: new Date().toISOString(),
       dirty: true,
-      source: doc.source || "local",
     });
 
-    await putDocument(updatedDoc);
+    await putItem(updatedItem);
     await reloadVault({ announceResults: false });
-    await renderDocumentView(updatedDoc);
-    announce(`Saved ${updatedDoc.title}`);
+    await renderItemView(updatedItem);
+    announce(`Saved ${updatedItem.title}`);
     els.editBtn.focus();
   } catch (err) {
     showInlineError(els.editError, err.message);
@@ -933,36 +1064,36 @@ async function saveCurrentNote(event) {
 }
 
 function handleDownloadCurrentNote() {
-  if (!state.currentDoc || !isEditableDoc(state.currentDoc)) return;
-  const doc = state.currentDoc;
-  const fmt = normalizeFormat(doc);
-  const ext = fmt === ".md" || fmt === ".markdown" ? fmt : ".txt";
-  const content = doc.body || "";
-  const filename = doc.relPath.split("/").pop() || sanitizeFilename(doc.title, ext);
-  const mimeType = ext === ".txt" ? "text/plain;charset=utf-8" : "text/markdown;charset=utf-8";
-  triggerFileDownload(filename, content, mimeType);
+  if (!state.currentItem || !isNoteItem(state.currentItem)) return;
+  const item = state.currentItem;
+  const content = formatNoteForTxtDownload(item);
+  const filename = sanitizeFilename(item.title, ".txt");
+  triggerFileDownload(filename, content, "text/plain;charset=utf-8");
   announce(`Downloaded ${filename}`);
 }
 
-// ---- Dialog 3: Move / Rename Document ----
+// ---- Dialog 3: Move / Rename / Tag Document ----
 
 function openMoveNoteDialog() {
-  if (!state.currentDoc) return;
-  const doc = state.currentDoc;
+  if (!state.currentItem) return;
+  const item = state.currentItem;
   state.lastDialogTrigger =
     document.activeElement instanceof HTMLElement ? document.activeElement : els.renameMoveBtn;
   clearInlineError(els.moveNoteError);
   els.moveNoteForm.reset();
 
-  const currentFolder = doc.folder || "/";
+  const currentFolder = item.folder || "/";
   if (!state.folders.includes(currentFolder)) {
     state.folders = ["/", ...state.folders.filter((f) => f !== "/"), currentFolder];
     populateFolderSelect(els.moveNoteFolderSelect);
   }
-  els.moveNoteCurrentPath.textContent = `Current path: ${doc.relPath}`;
-  els.moveNoteTitleInput.value = getTitleFromRelPath(doc.relPath) || doc.title || "";
+  const locLabel = currentFolder === "/" ? "Vault root (/)" : currentFolder;
+  const attSuffix = item.attachment?.fileName ? ` • ${item.attachment.fileName}` : "";
+  els.moveNoteCurrentPath.textContent = `Current: ${locLabel} • ${getItemKindLabel(item)}${attSuffix}`;
+  els.moveNoteTitleInput.value = item.title || "";
   els.moveNoteFolderSelect.value = state.folders.includes(currentFolder) ? currentFolder : "/";
   els.moveNoteNewFolderInput.value = "";
+  els.moveNoteTagsInput.value = Array.isArray(item.tags) ? item.tags.join(", ") : "";
 
   els.moveNoteDialog.showModal();
   els.moveNoteTitleInput.focus();
@@ -976,13 +1107,13 @@ function closeMoveNoteDialog() {
 
 async function handleMoveRenameSubmit(event) {
   event.preventDefault();
-  if (!state.currentDoc) {
+  if (!state.currentItem) {
     closeMoveNoteDialog();
     return;
   }
   clearInlineError(els.moveNoteError);
 
-  const doc = state.currentDoc;
+  const item = state.currentItem;
   const rawTitle = els.moveNoteTitleInput.value.trim();
   if (!rawTitle) {
     showInlineError(els.moveNoteError, "Please enter a document title.");
@@ -1006,43 +1137,38 @@ async function handleMoveRenameSubmit(event) {
     }
   }
 
-  const origExt = normalizeFormat(doc) || ".txt";
-  const filename = sanitizeFilename(rawTitle, origExt);
-  const cleanFolder = !targetFolder || targetFolder === "/" ? "" : targetFolder.replace(/^\/+|\/+$/g, "");
-  const newRelPath = cleanFolder ? `${cleanFolder}/${filename}` : filename;
-
-  if (newRelPath === doc.relPath) {
-    if (createdCustomFolder) {
-      rememberCustomFolder(createdCustomFolder);
-      rebuildMetadataLists();
-    }
-    closeMoveNoteDialog();
-    announce(`No path changes made to ${doc.title || doc.relPath}`);
-    return;
-  }
+  const nextTags = normalizeTags(els.moveNoteTagsInput.value);
 
   els.saveMoveNoteBtn.disabled = true;
   try {
     if (createdCustomFolder) {
       rememberCustomFolder(createdCustomFolder);
     }
-    const movedDoc = await renameDocument(doc.relPath, newRelPath);
+    const updatedItem = await moveOrRenameItem(item.id, {
+      title: rawTitle,
+      folder: targetFolder,
+      tags: nextTags,
+    });
     state.lastDialogTrigger = els.renameMoveBtn;
     closeMoveNoteDialog();
     await reloadVault({ announceResults: false });
-    const latestDoc = movedDoc || (await getDocument(newRelPath).catch(() => null));
-    if (latestDoc) {
-      await renderDocumentView(latestDoc);
+    const latestItem = updatedItem || (await getItem(item.id).catch(() => null));
+    if (latestItem) {
+      await renderItemView(latestItem);
     }
-    const movedFolder = (latestDoc?.folder || targetFolder || "/") !== (doc.folder || "/");
+    const movedFolder = (latestItem?.folder || targetFolder || "/") !== (item.folder || "/");
+    const renamedTitle = (latestItem?.title || rawTitle) !== (item.title || "");
     if (movedFolder) {
-      announce(`Moved document to ${newRelPath}`);
+      const destLabel = targetFolder === "/" ? "Vault root" : targetFolder;
+      announce(`Moved "${latestItem?.title || rawTitle}" to ${destLabel}`);
+    } else if (renamedTitle) {
+      announce(`Renamed document to ${latestItem?.title || rawTitle}`);
     } else {
-      announce(`Renamed document to ${latestDoc?.title || filename}`);
+      announce(`Updated ${latestItem?.title || rawTitle}`);
     }
   } catch (err) {
-    showInlineError(els.moveNoteError, err.message || "Could not move or rename document.");
-    announce(`Move or rename failed: ${err.message}`);
+    showInlineError(els.moveNoteError, err.message || "Could not update document.");
+    announce(`Update failed: ${err.message}`);
     els.moveNoteTitleInput.focus();
   } finally {
     els.saveMoveNoteBtn.disabled = false;
@@ -1052,18 +1178,20 @@ async function handleMoveRenameSubmit(event) {
 // ---- Dialog 4: Accessible Delete Confirmation ----
 
 function openDeleteDocDialog() {
-  if (!state.currentDoc) return;
-  const doc = state.currentDoc;
+  if (!state.currentItem) return;
+  const item = state.currentItem;
   state.lastDialogTrigger =
     document.activeElement instanceof HTMLElement ? document.activeElement : els.deleteDocBtn;
   clearInlineError(els.deleteDocError);
 
-  const label = doc.title || doc.relPath;
-  els.deleteDocSummary.textContent = `Remove "${label}" (${doc.relPath}) from your local offline vault?`;
+  const label = item.title || item.attachment?.fileName || "Untitled";
+  els.deleteDocSummary.textContent = `Remove "${label}" from your local offline vault?`;
 
-  const showDriveTrash = Boolean(doc.driveFileId || isDriveConnected());
-  els.deleteDriveTrashWrap.hidden = !showDriveTrash;
-  els.deleteDriveTrashCheckbox.checked = showDriveTrash;
+  const showDriveOption = Boolean(
+    item.attachment?.driveFileId || item.source === "drive" || isDriveConnected()
+  );
+  els.deleteDriveTrashWrap.hidden = !showDriveOption;
+  els.deleteDriveTrashCheckbox.checked = showDriveOption;
 
   els.deleteDocDialog.showModal();
   els.cancelDeleteDocBtn.focus();
@@ -1077,40 +1205,46 @@ function closeDeleteDocDialog() {
 
 async function handleConfirmDeleteDocument(event) {
   event.preventDefault();
-  if (!state.currentDoc) {
+  if (!state.currentItem) {
     closeDeleteDocDialog();
     return;
   }
   clearInlineError(els.deleteDocError);
 
-  const doc = state.currentDoc;
-  const label = doc.title || doc.relPath;
-  const wantsDriveTrash = !els.deleteDriveTrashWrap.hidden && els.deleteDriveTrashCheckbox.checked;
+  const item = state.currentItem;
+  const label = item.title || item.attachment?.fileName || "Untitled";
+  const wantsDriveSync = els.deleteDriveTrashWrap.hidden
+    ? true
+    : Boolean(els.deleteDriveTrashCheckbox.checked);
 
   els.confirmDeleteDocBtn.disabled = true;
   try {
-    await deleteDocument(doc.relPath);
-    await deleteBlob(doc.relPath).catch(() => {});
+    let trashedNow = false;
+    const attachmentDriveId = item.attachment?.driveFileId || "";
+    if (
+      wantsDriveSync &&
+      attachmentDriveId &&
+      isDriveConnected() &&
+      navigator.onLine !== false
+    ) {
+      try {
+        trashedNow = Boolean(await trashDriveFileNow(attachmentDriveId));
+      } catch {
+        trashedNow = false;
+      }
+    }
+
+    await deleteItem(item.id, { recordTombstone: wantsDriveSync });
+    await deleteBlob(item.id).catch(() => {});
 
     let driveSuffix = "";
-    if (wantsDriveTrash && doc.driveFileId) {
-      let trashedNow = false;
-      if (isDriveConnected() && navigator.onLine !== false) {
-        try {
-          trashedNow = Boolean(await trashDriveFileNow(doc.driveFileId));
-        } catch {
-          trashedNow = false;
-        }
-      }
-      if (trashedNow) {
-        driveSuffix = " and moved to Google Drive Trash";
-      } else {
-        await putDeletion({
-          relPath: doc.relPath,
-          driveFileId: doc.driveFileId,
-        });
-        driveSuffix = " and queued for Google Drive Trash on next sync";
-      }
+    if (trashedNow) {
+      driveSuffix = " and moved attachment to Google Drive Trash";
+    } else if (
+      wantsDriveSync &&
+      (attachmentDriveId || item.source === "drive" || isDriveConnected())
+    ) {
+      driveSuffix = " (removal will sync to Google Drive on next sync)";
     }
 
     state.lastDialogTrigger = els.readerHeading;
@@ -1129,89 +1263,100 @@ async function handleConfirmDeleteDocument(event) {
 
 // ---- Local File Import (.txt, .md, .pdf, images) ----
 
-async function importLocalFiles(fileList, targetFolder = "/") {
+async function importLocalFiles(fileList, targetFolder = "/", extraTags = "") {
   const files = Array.from(fileList || []);
-  if (files.length === 0) return;
+  if (files.length === 0) return 0;
 
-  const existingPaths = new Set(state.docs.map((d) => d.relPath));
   const folder = targetFolder || "/";
   let importedCount = 0;
-  let firstImportedPath = null;
+  let firstImportedId = null;
 
   for (const file of files) {
-    const ext = normalizeFormat(file.name) || (file.type === "application/pdf" ? ".pdf" : ".txt");
-    const safeName = sanitizeFilename(file.name.replace(/\.[^.]+$/, ""), ext);
-    const relPath = buildUniqueRelPath(folder, safeName, existingPaths);
-    existingPaths.add(relPath);
-
-    const nowMs = file.lastModified || Date.now();
-    const updated = new Date(nowMs).toISOString().slice(0, 10);
+    const ext = getFileExtension(file.name) || (file.type === "application/pdf" ? ".pdf" : ".txt");
+    const nowIso = new Date(file.lastModified || Date.now()).toISOString();
 
     if (TEXT_FORMATS.has(ext) || file.type.startsWith("text/")) {
       const rawText = await file.text();
-      const doc = parsePlainNote(relPath, rawText, nowMs, {
-        driveFileId: "",
-        driveModifiedTime: "",
+      const title = titleFromFilename(file.name);
+      const tags = mergeTags(extraTags, rawText);
+      const item = createItem({
+        kind: "note",
+        title,
+        folder,
+        tags,
+        favourite: false,
+        body: rawText,
+        summary: extractSummary(rawText),
+        createdAt: nowIso,
+        updatedAt: nowIso,
         dirty: true,
         source: "local",
       });
-      await putDocument(doc);
+      await putItem(item);
       importedCount += 1;
-      if (!firstImportedPath) firstImportedPath = relPath;
+      if (!firstImportedId) firstImportedId = item.id;
     } else if (ext === ".pdf" || file.type === "application/pdf") {
       const buffer = await file.arrayBuffer();
-      const pdfText = await extractPdfTextFromBuffer(buffer).catch(() => "");
-      const title = getTitleFromRelPath(relPath);
-      const doc = {
-        relPath,
-        folder,
+      const extractedText = await extractPdfTextFromBuffer(buffer).catch(() => "");
+      const title = titleFromFilename(file.name);
+      const tags = normalizeTags(extraTags);
+      const item = createItem({
+        kind: "pdf",
         title,
-        tags: [],
-        format: ".pdf",
-        updated,
-        summary: pdfText ? extractSummary(pdfText) : "Imported PDF document.",
+        folder,
+        tags,
+        favourite: false,
         body: "",
-        pdfText,
-        size: file.size,
-        mtimeMs: nowMs,
-        driveFileId: "",
-        driveModifiedTime: "",
+        summary: extractedText ? extractSummary(extractedText) : "Imported PDF document.",
+        attachment: {
+          fileName: file.name || sanitizeFilename(title, ".pdf"),
+          mimeType: file.type || "application/pdf",
+          size: Number(file.size || 0),
+          driveFileId: "",
+          extractedText,
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
         dirty: true,
         source: "local",
-      };
-      await putBlob(relPath, file);
-      await putDocument(doc);
+      });
+      await putBlob(item.id, file);
+      await putItem(item);
       importedCount += 1;
-      if (!firstImportedPath) firstImportedPath = relPath;
+      if (!firstImportedId) firstImportedId = item.id;
     } else if (IMAGE_FORMATS.has(ext) || file.type.startsWith("image/")) {
-      const title = getTitleFromRelPath(relPath);
-      const doc = {
-        relPath,
-        folder,
+      const title = titleFromFilename(file.name);
+      const tags = normalizeTags(extraTags);
+      const item = createItem({
+        kind: "image",
         title,
-        tags: [],
-        format: ext || ".png",
-        updated,
-        summary: "Imported image reference.",
+        folder,
+        tags,
+        favourite: false,
         body: "",
-        pdfText: "",
-        size: file.size,
-        mtimeMs: nowMs,
-        driveFileId: "",
-        driveModifiedTime: "",
+        summary: "Imported image reference.",
+        attachment: {
+          fileName: file.name || sanitizeFilename(title, ext || ".png"),
+          mimeType: file.type || "image/png",
+          size: Number(file.size || 0),
+          driveFileId: "",
+          extractedText: "",
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
         dirty: true,
         source: "local",
-      };
-      await putBlob(relPath, file);
-      await putDocument(doc);
+      });
+      await putBlob(item.id, file);
+      await putItem(item);
       importedCount += 1;
-      if (!firstImportedPath) firstImportedPath = relPath;
+      if (!firstImportedId) firstImportedId = item.id;
     }
   }
 
   await reloadVault({ announceResults: false });
-  if (firstImportedPath) {
-    await openDocument(firstImportedPath, { announceOpen: false });
+  if (firstImportedId) {
+    await openItem(firstImportedId, { announceOpen: false });
   }
   const noun = importedCount === 1 ? "file" : "files";
   announce(`Imported ${importedCount} local ${noun}`);
@@ -1240,6 +1385,7 @@ function openNewNoteDialog({ prefillTitle = "", prefillBody = "" } = {}) {
     els.newNoteFolderSelect.value = "/";
   }
   els.newNoteNewFolderInput.value = "";
+  els.newNoteTagsInput.value = "";
 
   if (prefillTitle) {
     els.newNoteTitleInput.value = prefillTitle;
@@ -1291,9 +1437,7 @@ async function handleCreateNote(event) {
   }
 
   const bodyRaw = els.newNoteBodyInput.value || "";
-  const filename = sanitizeFilename(title, ".txt");
-
-  const findings = scanSensitive(bodyRaw, filename);
+  const findings = scanSensitive(bodyRaw, title);
   if (findings.length > 0 && !els.newNotePrivacyConfirm.checked) {
     renderPrivacyFindings(els.newNotePrivacyList, findings);
     els.newNotePrivacyAlert.hidden = false;
@@ -1306,21 +1450,27 @@ async function handleCreateNote(event) {
 
   els.createNoteSubmitBtn.disabled = true;
   try {
-    const existingPaths = new Set(state.docs.map((d) => d.relPath));
-    const relPath = buildUniqueRelPath(folder, filename, existingPaths);
-
-    const doc = parsePlainNote(relPath, bodyRaw, Date.now(), {
-      driveFileId: "",
-      driveModifiedTime: "",
+    const tags = mergeTags(els.newNoteTagsInput.value, bodyRaw);
+    const nowIso = new Date().toISOString();
+    const item = createItem({
+      kind: "note",
+      title,
+      folder,
+      tags,
+      favourite: false,
+      body: bodyRaw,
+      summary: extractSummary(bodyRaw),
+      createdAt: nowIso,
+      updatedAt: nowIso,
       dirty: true,
       source: "local",
     });
 
-    await putDocument(doc);
+    await putItem(item);
     closeNewNoteDialog();
     await reloadVault({ announceResults: false });
-    await renderDocumentView(doc);
-    announce(`Created ${doc.title}`);
+    await renderItemView(item);
+    announce(`Created ${item.title}`);
   } catch (err) {
     showInlineError(els.newNoteError, err.message);
   } finally {
@@ -1334,7 +1484,6 @@ function populateSettingsForm() {
   state.settings = loadSettings();
   els.googleClientIdInput.value = state.settings.googleClientId || "";
   els.vaultFolderNameInput.value = state.settings.vaultFolderName || "cdp-brain";
-  els.syncIndexCheckbox.checked = state.settings.syncIndexMd !== false;
   updateConnectionStatus();
 }
 
@@ -1360,16 +1509,15 @@ function closeSettingsDialog() {
 function persistSettingsFromForm() {
   const googleClientId = els.googleClientIdInput.value.trim();
   const vaultFolderName = els.vaultFolderNameInput.value.trim() || "cdp-brain";
-  const syncIndexMd = Boolean(els.syncIndexCheckbox.checked);
 
   const folderChanged = vaultFolderName !== (state.settings.vaultFolderName || "cdp-brain");
   const patch = {
     googleClientId,
     vaultFolderName,
-    syncIndexMd,
   };
   if (folderChanged) {
     patch.vaultFolderId = "";
+    patch.vaultJsonFileId = "";
   }
   state.settings = saveSettings(patch) || { ...state.settings, ...patch };
   return state.settings;
@@ -1424,7 +1572,7 @@ async function handleSyncDrive({ forceFullSync = false } = {}) {
     return;
   }
   if (navigator.onLine === false) {
-    announce("Cannot sync while offline. Your notes remain available locally.");
+    announce("Cannot sync while offline. Your vault remains available locally.");
     return;
   }
 
@@ -1441,7 +1589,6 @@ async function handleSyncDrive({ forceFullSync = false } = {}) {
     const result = await syncWithGoogleDrive({
       folderName: state.settings.vaultFolderName || "cdp-brain",
       folderId: state.settings.vaultFolderId || "",
-      syncIndexMd: state.settings.syncIndexMd !== false,
       forceFullSync: Boolean(forceFullSync),
       onProgress: (msg) => {
         if (typeof msg === "string" && msg.trim()) {
@@ -1450,17 +1597,20 @@ async function handleSyncDrive({ forceFullSync = false } = {}) {
       },
     });
 
-    const patch = { lastSyncAt: new Date().toISOString() };
+    const patch = { lastSyncAt: result?.syncedAt || new Date().toISOString() };
     if (result?.folderId) {
       patch.vaultFolderId = result.folderId;
+    }
+    if (result?.vaultJsonFileId) {
+      patch.vaultJsonFileId = result.vaultJsonFileId;
     }
     state.settings = saveSettings(patch) || { ...state.settings, ...patch };
 
     await reloadVault({ announceResults: false });
-    if (state.selectedPath) {
-      const refreshed = await getDocument(state.selectedPath).catch(() => null);
+    if (state.selectedId) {
+      const refreshed = await getItem(state.selectedId).catch(() => null);
       if (refreshed) {
-        await renderDocumentView(refreshed);
+        await renderItemView(refreshed);
       } else {
         clearReaderView();
         runSearch({ announceResults: false, autoSelectFirst: true });
@@ -1469,18 +1619,17 @@ async function handleSyncDrive({ forceFullSync = false } = {}) {
 
     const pulled = Number(result?.pulled || 0);
     const pushed = Number(result?.pushed || 0);
-    const skipped = Number(result?.skipped || 0);
     const trashed = Number(result?.trashed || 0);
-    const pruned = Number(result?.pruned || 0);
+    const deletedLocally = Number(result?.deletedLocally || 0);
     const blocked = Array.isArray(result?.blockedSensitive) ? result.blockedSensitive : [];
 
     if (blocked.length > 0) {
       els.syncBlockedList.textContent = "";
-      for (const item of blocked) {
+      for (const entry of blocked) {
         const li = document.createElement("li");
-        const path = item.relPath || item.title || "Note";
-        const count = Array.isArray(item.findings) ? item.findings.length : 1;
-        li.textContent = `${path} (${count} flagged ${count === 1 ? "pattern" : "patterns"})`;
+        const label = entry.title || entry.id || "Item";
+        const count = Array.isArray(entry.findings) ? entry.findings.length : 1;
+        li.textContent = `${label} (${count} flagged ${count === 1 ? "pattern" : "patterns"})`;
         els.syncBlockedList.appendChild(li);
       }
       els.syncBlockedAlert.hidden = false;
@@ -1488,8 +1637,7 @@ async function handleSyncDrive({ forceFullSync = false } = {}) {
 
     const parts = [`${pulled} pulled`, `${pushed} pushed`];
     if (trashed > 0) parts.push(`${trashed} trashed`);
-    if (pruned > 0) parts.push(`${pruned} pruned`);
-    if (skipped > 0) parts.push(`${skipped} unchanged`);
+    if (deletedLocally > 0) parts.push(`${deletedLocally} removed locally`);
     if (blocked.length > 0) parts.push(`${blocked.length} held local by privacy check`);
 
     const prefix = forceFullSync ? "Full re-sync complete" : "Sync complete";
@@ -1508,7 +1656,7 @@ async function handleSyncDrive({ forceFullSync = false } = {}) {
 function handleDisconnectDrive() {
   disconnectGoogleDrive();
   updateConnectionStatus();
-  showInlineInfo(els.settingsFeedback, "Disconnected from Google Drive. Offline notes remain in this browser.");
+  showInlineInfo(els.settingsFeedback, "Disconnected from Google Drive. Offline items remain in this browser.");
   announce("Disconnected from Google Drive");
 }
 
@@ -1518,7 +1666,7 @@ async function handleExportZip() {
   announce("Building plain-files ZIP archive…");
   try {
     const res = await exportVaultAsZip({
-      getAllDocuments,
+      getAllItems,
       getBlob,
       includeIndexMd: true,
     });
@@ -1562,10 +1710,10 @@ async function handleImportBackup(file) {
     populateSettingsForm();
     await reloadVault({ announceResults: false, autoSelectFirst: true });
     const count = Number(
-      res?.importedDocuments ?? res?.imported ?? res?.documents ?? state.docs.length
+      res?.importedItems ?? res?.importedDocuments ?? res?.imported ?? state.items.length
     );
-    showInlineInfo(els.settingsFeedback, `Imported backup (${count} documents in vault).`);
-    announce(`Imported offline backup (${count} documents)`);
+    showInlineInfo(els.settingsFeedback, `Imported backup (${count} items in vault).`);
+    announce(`Imported offline backup (${count} items)`);
   } catch (err) {
     showInlineError(els.settingsError, err.message || "Backup import failed.");
     announce(`Backup import failed: ${err.message}`);
@@ -1573,7 +1721,7 @@ async function handleImportBackup(file) {
 }
 
 function handleDownloadIndex() {
-  const indexMd = renderIndexMarkdown(state.docs);
+  const indexMd = renderIndexMarkdown(state.items);
   triggerFileDownload("_index.md", indexMd, "text/markdown;charset=utf-8");
   showInlineInfo(els.settingsFeedback, "Downloaded _index.md.");
   announce("Downloaded _index.md");
@@ -1589,6 +1737,12 @@ function resetNotionPreview() {
   if (els.notionAllowSensitiveCheckbox) els.notionAllowSensitiveCheckbox.checked = false;
 }
 
+function formatNotionPlanEntryLabel(entry) {
+  if (entry.destRelPath) return entry.destRelPath;
+  const folder = entry.folder && entry.folder !== "/" ? `${entry.folder}/` : "";
+  return `${folder}${entry.title || entry.fileName || entry.sourcePath || "Untitled"}`;
+}
+
 function renderNotionPreview(plan) {
   state.pendingNotionPlan = plan;
   const noteCount = plan.notes.length;
@@ -1596,38 +1750,38 @@ function renderNotionPreview(plan) {
   const sensCount = plan.sensitiveNotes.length;
 
   els.notionPreviewSummary.textContent =
-    `Dry-run preview: ${noteCount} plain-text ${noteCount === 1 ? "note" : "notes"}, ` +
+    `Dry-run preview: ${noteCount} ${noteCount === 1 ? "note" : "notes"}, ` +
     `${attCount} ${attCount === 1 ? "attachment" : "attachments"} (PDF/images)` +
     (sensCount > 0 ? `, ${sensCount} flagged by privacy check` : "") +
     ".";
 
   els.notionPreviewList.textContent = "";
   const sampleItems = [
-    ...plan.notes.map((n) => n.destRelPath),
-    ...plan.attachments.map((a) => a.destRelPath),
+    ...plan.notes.map(formatNotionPlanEntryLabel),
+    ...plan.attachments.map(formatNotionPlanEntryLabel),
   ];
   const shown = sampleItems.slice(0, 8);
-  for (const rel of shown) {
+  for (const label of shown) {
     const li = document.createElement("li");
-    li.textContent = rel;
+    li.textContent = label;
     els.notionPreviewList.appendChild(li);
   }
   if (sampleItems.length > shown.length) {
     const li = document.createElement("li");
-    li.textContent = `…and ${sampleItems.length - shown.length} more files`;
+    li.textContent = `…and ${sampleItems.length - shown.length} more items`;
     els.notionPreviewList.appendChild(li);
   }
 
   els.notionPrivacyList.textContent = "";
   els.notionAllowSensitiveCheckbox.checked = false;
   if (sensCount > 0) {
-    for (const item of plan.sensitiveNotes) {
+    for (const entry of plan.sensitiveNotes) {
       const li = document.createElement("li");
-      const first = item.sensitiveFindings[0];
+      const first = entry.sensitiveFindings[0];
       const detail = first
         ? `${first.label}: ${first.redactedExcerpt}`
-        : `${item.sensitiveFindings.length} flagged pattern(s)`;
-      li.textContent = `${item.destRelPath} — ${detail}`;
+        : `${entry.sensitiveFindings.length} flagged pattern(s)`;
+      li.textContent = `${formatNotionPlanEntryLabel(entry)} — ${detail}`;
       els.notionPrivacyList.appendChild(li);
     }
     els.notionPrivacyAlert.hidden = false;
@@ -1654,8 +1808,13 @@ async function handleNotionSource(entries) {
     return;
   }
 
-  const existingPaths = new Set(state.docs.map((d) => d.relPath));
-  const plan = planNotionImport(entries, existingPaths);
+  const existingKeys = new Set(
+    state.items.map((item) => {
+      const folder = item.folder && item.folder !== "/" ? `${item.folder}/` : "";
+      return `${folder}${item.attachment?.fileName || item.title || item.id}`;
+    })
+  );
+  const plan = planNotionImport(entries, existingKeys);
   if (plan.notes.length === 0 && plan.attachments.length === 0) {
     showInlineError(
       els.settingsError,
@@ -1677,7 +1836,7 @@ async function handleApplyNotionImport() {
     const allowSensitive = Boolean(els.notionAllowSensitiveCheckbox.checked);
     const res = await applyNotionImportPlan(plan, {
       allowSensitive,
-      putDocument,
+      putItem,
       putBlob,
       extractPdfText: extractPdfTextFromBuffer,
     });
@@ -1685,7 +1844,7 @@ async function handleApplyNotionImport() {
     await reloadVault({ announceResults: false, autoSelectFirst: true });
 
     const msg =
-      `Notion import complete: ${res.importedNotes} plain-text ${res.importedNotes === 1 ? "note" : "notes"}, ` +
+      `Notion import complete: ${res.importedNotes} ${res.importedNotes === 1 ? "note" : "notes"}, ` +
       `${res.importedAttachments} ${res.importedAttachments === 1 ? "attachment" : "attachments"}` +
       (res.skippedSensitive > 0 ? `, ${res.skippedSensitive} sensitive skipped` : "") +
       ".";
@@ -1893,7 +2052,7 @@ function bindEvents() {
   });
   window.addEventListener("offline", () => {
     updateConnectionStatus();
-    announce("Offline mode active. All cached notes remain searchable.");
+    announce("Offline mode active. All cached items remain searchable.");
   });
 
   // Search & filters
@@ -1918,23 +2077,28 @@ function bindEvents() {
     runSearch({ announceResults: true });
   });
 
+  els.favFilterBtn.addEventListener("click", handleToggleFavFilter);
+
   els.clearFiltersBtn.addEventListener("click", () => {
     els.searchInput.value = "";
     els.folderFilter.value = "";
     els.tagFilter.value = "";
+    state.favouritesOnly = false;
+    syncFavFilterButton();
     runSearch({ announceResults: true });
     els.searchInput.focus();
   });
 
   // Reader & editor actions
+  els.favBtn.addEventListener("click", handleToggleFavourite);
   els.editBtn.addEventListener("click", enterEditMode);
   els.renameMoveBtn.addEventListener("click", openMoveNoteDialog);
   els.downloadNoteBtn.addEventListener("click", handleDownloadCurrentNote);
   els.deleteDocBtn.addEventListener("click", openDeleteDocDialog);
   els.cancelEditBtn.addEventListener("click", () => {
     exitEditMode();
-    if (state.currentDoc) {
-      announce(`Cancelled editing ${state.currentDoc.title}`);
+    if (state.currentItem) {
+      announce(`Cancelled editing ${state.currentItem.title}`);
     }
     els.editBtn.focus();
   });
@@ -1972,7 +2136,7 @@ function bindEvents() {
       return;
     }
     try {
-      await importLocalFiles(files, folder);
+      await importLocalFiles(files, folder, els.newNoteTagsInput.value);
       closeNewNoteDialog();
     } catch (err) {
       showInlineError(els.newNoteError, err.message || "File import failed.");
@@ -1981,7 +2145,7 @@ function bindEvents() {
     }
   });
 
-  // Move / Rename dialog
+  // Move / Rename / Tag dialog
   bindDialogHandlers(
     els.moveNoteDialog,
     [els.closeMoveNoteBtn, els.cancelMoveNoteBtn],
@@ -2075,6 +2239,7 @@ function bindEvents() {
 
 async function init() {
   initTheme();
+  syncFavFilterButton();
   updateOriginGuide();
   updateConnectionStatus();
   bindEvents();

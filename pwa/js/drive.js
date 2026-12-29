@@ -1,5 +1,6 @@
 /**
- * Client-only Google Drive v3 incremental sync for cdp-brain PWA.
+ * Client-only Google Drive v3 JSON vault sync (`cdp-brain.json` +
+ * `attachments/`) for cdp-brain PWA.
  *
  * Security & privacy invariants:
  * - OAuth access token lives strictly in JS memory (`accessToken`,
@@ -7,31 +8,31 @@
  * - Google Identity Services (`https://accounts.google.com/gsi/client`) is
  *   lazy-loaded ONLY when `connectGoogleDrive(clientId)` is explicitly called.
  * - All Drive reads and writes are strictly scoped to the resolved
- *   `cdp-brain` folder ID and its descendants.
- * - Dirty local notes are scanned with `scanSensitive()` before upload; flagged
- *   notes are blocked unless `allowSensitive === true`.
- * - Plain-text `.txt` notes are uploaded as genuine raw `text/plain`
- *   (`multipart/related`) so Google Drive never auto-converts them to Google
- *   Docs wrappers. Legacy `.md` notes preserve `text/markdown`.
+ *   `cdp-brain` folder ID (`cdp-brain.json` + `attachments/`).
+ * - Dirty local items are scanned with `scanSensitive()` before upload; flagged
+ *   items are held local-only unless `allowSensitive === true`.
+ * - Deleted binary attachments are moved to reversible Google Drive Trash
+ *   (`PATCH {"trashed": true}`), never permanently deleted.
  */
 
 import {
-  extractSummary,
-  getTitleFromRelPath,
-  parsePlainNote,
-  renderIndexMarkdown,
-} from './notes.js';
+  VAULT_SCHEMA_VERSION,
+  createItem,
+  mergeVaultSnapshots,
+} from './model.js';
 import { extractPdfTextFromBuffer } from './pdfText.js';
 import { scanSensitive } from './privacy.js';
 import {
   deleteBlob,
-  deleteDeletion,
-  deleteDocument,
-  getAllDeletions,
-  getAllDocuments,
+  deleteItem,
+  deleteTombstone,
+  getAllItems,
+  getAllTombstones,
   getBlob,
+  loadSettings,
   putBlob,
-  putDocument,
+  putItem,
+  putTombstone,
   saveSettings,
 } from './storage.js';
 
@@ -40,25 +41,8 @@ const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
-const GOOGLE_DOC_MIME = 'application/vnd.google-apps.document';
-const INDEX_FILENAME = '_index.md';
-
-const IGNORED_FILENAMES = new Set([INDEX_FILENAME, 'desktop.ini', 'Thumbs.db', 'Icon\r']);
-const SUPPORTED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic']);
-const SUPPORTED_TEXT_EXTS = new Set(['.md', '.txt']);
-const SUPPORTED_PDF_EXTS = new Set(['.pdf']);
-
-const EXT_TO_MIME = {
-  '.md': 'text/markdown',
-  '.txt': 'text/plain',
-  '.pdf': 'application/pdf',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.heic': 'image/heic',
-};
+const VAULT_JSON_FILENAME = 'cdp-brain.json';
+const ATTACHMENTS_FOLDER_NAME = 'attachments';
 
 // Strictly in-memory OAuth token state (never persisted).
 let accessToken = null;
@@ -215,26 +199,6 @@ function escapeDriveQueryLiteral(value) {
   return String(value ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
-function getFileExtension(name) {
-  const idx = name.lastIndexOf('.');
-  if (idx <= 0) return '';
-  return name.slice(idx).toLowerCase();
-}
-
-function isIgnoredName(name) {
-  if (!name || name.startsWith('.')) return true;
-  if (IGNORED_FILENAMES.has(name)) return true;
-  if (name.endsWith('.tmp') || name.includes('.tmp.')) return true;
-  return false;
-}
-
-function formatIsoDate(isoString) {
-  if (typeof isoString === 'string' && isoString.length >= 10) {
-    return isoString.slice(0, 10);
-  }
-  return new Date().toISOString().slice(0, 10);
-}
-
 async function driveJsonRequest(fetchImpl, token, url, options = {}) {
   const headers = {
     Authorization: `Bearer ${token}`,
@@ -359,44 +323,34 @@ async function listFolderChildren(fetchImpl, token, parentId) {
   return all;
 }
 
-function buildUploadUrl(fileId, parentId, oldParentId) {
+function buildUploadUrl(fileId) {
   const isUpdate = Boolean(fileId);
   const params = new URLSearchParams({
     uploadType: 'multipart',
     fields: 'id,name,modifiedTime,size,parents',
   });
-  if (isUpdate && parentId && oldParentId && parentId !== oldParentId) {
-    params.set('addParents', parentId);
-    params.set('removeParents', oldParentId);
-  }
   return isUpdate
     ? `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(fileId)}?${params.toString()}`
     : `${DRIVE_UPLOAD_BASE}/files?${params.toString()}`;
 }
 
-async function uploadMultipartText(
-  fetchImpl,
-  token,
-  { fileId = '', name, parentId, oldParentId = '', mimeType, content }
-) {
-  const boundary = `cdp_brain_boundary_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+async function uploadMultipartJson(fetchImpl, token, { fileId = '', name, parentId, content }) {
+  const boundary = `cdp_brain_json_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const isUpdate = Boolean(fileId);
   const metadata = isUpdate
-    ? { name, mimeType }
-    : { name, mimeType, parents: [parentId] };
+    ? { name, mimeType: 'application/json' }
+    : { name, mimeType: 'application/json', parents: [parentId] };
 
   const body =
     `--${boundary}\r\n` +
     'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
     `${JSON.stringify(metadata)}\r\n` +
     `--${boundary}\r\n` +
-    `Content-Type: ${mimeType}; charset=UTF-8\r\n\r\n` +
+    'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
     `${content}\r\n` +
     `--${boundary}--`;
 
-  const url = buildUploadUrl(fileId, parentId, oldParentId);
-
-  return driveJsonRequest(fetchImpl, token, url, {
+  return driveJsonRequest(fetchImpl, token, buildUploadUrl(fileId), {
     method: isUpdate ? 'PATCH' : 'POST',
     headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
     body,
@@ -406,9 +360,9 @@ async function uploadMultipartText(
 async function uploadMultipartBinary(
   fetchImpl,
   token,
-  { fileId = '', name, parentId, oldParentId = '', mimeType, bytes }
+  { fileId = '', name, parentId, mimeType, bytes }
 ) {
-  const boundary = `cdp_brain_boundary_bin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const boundary = `cdp_brain_bin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const isUpdate = Boolean(fileId);
   const metadata = isUpdate
     ? { name, mimeType }
@@ -428,9 +382,7 @@ async function uploadMultipartBinary(
   payload.set(bytes, preamble.byteLength);
   payload.set(epilogue, preamble.byteLength + bytes.byteLength);
 
-  const url = buildUploadUrl(fileId, parentId, oldParentId);
-
-  return driveJsonRequest(fetchImpl, token, url, {
+  return driveJsonRequest(fetchImpl, token, buildUploadUrl(fileId), {
     method: isUpdate ? 'PATCH' : 'POST',
     headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
     body: payload,
@@ -474,51 +426,104 @@ export async function trashDriveFileNow(
   return true;
 }
 
-async function ensureFolderPath(fetchImpl, token, folderPath, folderIdByPath) {
-  if (!folderPath || folderPath === '/') {
-    return folderIdByPath.get('/');
-  }
-  if (folderIdByPath.has(folderPath)) {
-    return folderIdByPath.get(folderPath);
-  }
+function toPortableRemoteItem(item) {
+  return {
+    id: item.id,
+    kind: item.kind,
+    title: item.title,
+    folder: item.folder,
+    tags: Array.isArray(item.tags) ? [...item.tags] : [],
+    favourite: Boolean(item.favourite),
+    body: item.body || '',
+    summary: item.summary || '',
+    attachment: item.attachment ? { ...item.attachment } : null,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+  };
+}
 
-  const parts = folderPath.split('/').filter(Boolean);
-  let currentPath = '';
-  let parentId = folderIdByPath.get('/');
+function scanItemSensitive(item) {
+  const bodyAndExtracted = `${item.body || ''}\n${item.attachment?.extractedText || ''}`;
+  const findings = scanSensitive(bodyAndExtracted, item.title || '');
+  if (
+    findings.length === 0 &&
+    item.attachment?.fileName &&
+    item.attachment.fileName !== item.title
+  ) {
+    return scanSensitive('', item.attachment.fileName);
+  }
+  return findings;
+}
 
-  for (const part of parts) {
-    currentPath = currentPath ? `${currentPath}/${part}` : part;
-    if (folderIdByPath.has(currentPath)) {
-      parentId = folderIdByPath.get(currentPath);
-    } else {
-      const createdId = await createDriveFolder(fetchImpl, token, part, parentId);
-      folderIdByPath.set(currentPath, createdId);
-      parentId = createdId;
+function snapshotsDiffer(remoteSnapshot, outboundItems, outboundTombstones, outboundFolders) {
+  if (!remoteSnapshot) return true;
+
+  const remoteItems = Array.isArray(remoteSnapshot.items)
+    ? remoteSnapshot.items.map((raw) => toPortableRemoteItem(createItem(raw)))
+    : [];
+  if (remoteItems.length !== outboundItems.length) return true;
+
+  const remoteById = new Map(remoteItems.map((i) => [i.id, i]));
+  for (const item of outboundItems) {
+    const prev = remoteById.get(item.id);
+    if (!prev || JSON.stringify(prev) !== JSON.stringify(item)) {
+      return true;
     }
   }
 
-  return parentId;
+  const remoteTombs =
+    remoteSnapshot.tombstones && typeof remoteSnapshot.tombstones === 'object'
+      ? remoteSnapshot.tombstones
+      : {};
+  const remoteTombKeys = Object.keys(remoteTombs).sort();
+  const outboundTombKeys = Object.keys(outboundTombstones).sort();
+  if (remoteTombKeys.length !== outboundTombKeys.length) return true;
+  for (let i = 0; i < outboundTombKeys.length; i += 1) {
+    const k = outboundTombKeys[i];
+    if (remoteTombKeys[i] !== k || remoteTombs[k] !== outboundTombstones[k]) {
+      return true;
+    }
+  }
+
+  const remoteFolders = Array.isArray(remoteSnapshot.folders) ? remoteSnapshot.folders : [];
+  if (
+    remoteFolders.length !== outboundFolders.length ||
+    remoteFolders.some((f, idx) => f !== outboundFolders[idx])
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
- * Perform bidirectional incremental sync with the user's `cdp-brain`
- * folder in Google Drive.
+ * Perform bidirectional single-file JSON vault sync (`cdp-brain.json` +
+ * `attachments/`) with Google Drive.
  *
  * @param {object} [options]
  * @param {string} [options.folderName='cdp-brain']
  * @param {string} [options.folderId='']
- * @param {boolean} [options.syncIndexMd=true]
  * @param {boolean} [options.allowSensitive=false]
  * @param {boolean} [options.forceFullSync=false]
  * @param {(message: string) => void | null} [options.onProgress=null]
  * @param {typeof fetch} [options.fetchImpl=globalThis.fetch]
  * @param {string | null} [options.tokenOverride=null]
- * @returns {Promise<{ folderId: string, folderName: string, pulled: number, skipped: number, pushed: number, trashed: number, pruned: number, blockedSensitive: Array<{ relPath: string, title: string, findings: Array<object> }>, indexSynced: boolean, warnings: string[], syncedAt: string }>}
+ * @returns {Promise<{
+ *   folderId: string,
+ *   folderName: string,
+ *   vaultJsonFileId: string,
+ *   pulled: number,
+ *   pushed: number,
+ *   trashed: number,
+ *   deletedLocally: number,
+ *   blockedSensitive: Array<{ id: string, title: string, folder: string, findings: Array<object> }>,
+ *   warnings: string[],
+ *   syncedAt: string,
+ * }>}
  */
 export async function syncWithGoogleDrive({
   folderName = 'cdp-brain',
   folderId = '',
-  syncIndexMd = true,
   allowSensitive = false,
   forceFullSync = false,
   onProgress = null,
@@ -539,418 +544,302 @@ export async function syncWithGoogleDrive({
     }
   };
 
+  const warnings = [];
+  const blockedSensitive = [];
+  const blockedIds = new Set();
+
+  // Step 1: Resolve/create root `cdp-brain/` folder and `attachments/` subfolder.
   report(`Resolving "${folderName}" folder in Google Drive…`);
   const rootFolderId = await resolveVaultFolderId(fetchImpl, token, folderName, folderId);
   saveSettings({ vaultFolderId: rootFolderId, vaultFolderName: folderName });
 
-  const folderIdByPath = new Map([['/', rootFolderId]]);
-  const remoteFiles = [];
-  let remoteIndexFileId = '';
-  const warnings = [];
+  report(`Scanning "${folderName}" root…`);
+  const rootChildren = await listFolderChildren(fetchImpl, token, rootFolderId);
 
-  // Step 1: Walk subfolders strictly inside rootFolderId.
-  const queue = [{ id: rootFolderId, folderPath: '/' }];
-  const visitedFolders = new Set([rootFolderId]);
+  let remoteJsonFileId = '';
+  let attachmentsFolderId = '';
 
-  while (queue.length > 0) {
-    const { id: currentId, folderPath } = queue.shift();
-    report(`Scanning ${folderPath === '/' ? folderName : folderPath}…`);
-    const children = await listFolderChildren(fetchImpl, token, currentId);
-
-    for (const entry of children) {
-      const name = String(entry.name || '');
-      if (!name || name.startsWith('.')) continue;
-
-      if (entry.mimeType === FOLDER_MIME) {
-        if (visitedFolders.has(entry.id)) continue;
-        visitedFolders.add(entry.id);
-        const childFolderPath = folderPath === '/' ? name : `${folderPath}/${name}`;
-        folderIdByPath.set(childFolderPath, entry.id);
-        queue.push({ id: entry.id, folderPath: childFolderPath });
-        continue;
-      }
-
-      if (folderPath === '/' && name === INDEX_FILENAME) {
-        remoteIndexFileId = entry.id;
-        continue;
-      }
-
-      if (isIgnoredName(name)) continue;
-
-      const isGoogleDoc = entry.mimeType === GOOGLE_DOC_MIME;
-      const ext = getFileExtension(name);
-      const isSupportedRegular =
-        SUPPORTED_TEXT_EXTS.has(ext) ||
-        SUPPORTED_PDF_EXTS.has(ext) ||
-        SUPPORTED_IMAGE_EXTS.has(ext);
-
-      if (!isGoogleDoc && !isSupportedRegular) {
-        continue;
-      }
-
-      // Normalize legacy Google Docs wrappers to `.txt` when they lack a text extension.
-      const normalizedName = isGoogleDoc
-        ? SUPPORTED_TEXT_EXTS.has(ext)
-          ? name
-          : `${name}.txt`
-        : name;
-      const normalizedExt = isGoogleDoc
-        ? SUPPORTED_TEXT_EXTS.has(ext)
-          ? ext
-          : '.txt'
-        : ext;
-      const relPath =
-        folderPath === '/' ? normalizedName : `${folderPath}/${normalizedName}`;
-      const remoteParentId =
-        Array.isArray(entry.parents) && entry.parents.length > 0 ? entry.parents[0] : currentId;
-
-      remoteFiles.push({
-        id: entry.id,
-        name: normalizedName,
-        relPath,
-        folder: folderPath,
-        parentId: remoteParentId,
-        mimeType: entry.mimeType || '',
-        isGoogleDoc,
-        ext: normalizedExt,
-        modifiedTime: entry.modifiedTime || '',
-        size: entry.size != null ? Number(entry.size) : null,
-      });
+  for (const child of rootChildren) {
+    if (child.mimeType === FOLDER_MIME && child.name === ATTACHMENTS_FOLDER_NAME && !attachmentsFolderId) {
+      attachmentsFolderId = child.id;
+    } else if (child.mimeType !== FOLDER_MIME && child.name === VAULT_JSON_FILENAME && !remoteJsonFileId) {
+      remoteJsonFileId = child.id;
     }
   }
 
-  const remoteIdByPath = new Map(remoteFiles.map((r) => [r.relPath, r.id]));
-  const remoteParentById = new Map(remoteFiles.map((r) => [r.id, r.parentId]));
+  if (!attachmentsFolderId) {
+    report(`Creating "${ATTACHMENTS_FOLDER_NAME}/" folder in Google Drive…`);
+    attachmentsFolderId = await createDriveFolder(
+      fetchImpl,
+      token,
+      ATTACHMENTS_FOLDER_NAME,
+      rootFolderId
+    );
+  }
 
-  // Step 0: Process queued Drive deletions (move to reversible Google Drive Trash).
-  const pendingDeletions = await getAllDeletions();
-  const deletedRelPaths = new Set();
-  const deletedDriveIds = new Set();
-  let trashed = 0;
-
-  for (const deletion of pendingDeletions) {
-    const relPath = deletion?.relPath || '';
-    if (!relPath) continue;
-    const targetId = deletion.driveFileId || remoteIdByPath.get(relPath) || '';
-    deletedRelPaths.add(relPath);
-    if (targetId) {
-      deletedDriveIds.add(targetId);
-    }
-
-    if (!targetId) {
-      await deleteDeletion(relPath);
-      continue;
-    }
-
-    report(`Moving ${relPath} to Google Drive Trash…`);
+  // Step 2: Download and parse remote `cdp-brain.json` if it exists.
+  let remoteSnapshot = null;
+  if (remoteJsonFileId) {
+    report(`Downloading ${VAULT_JSON_FILENAME}…`);
+    const rawJson = await driveTextRequest(
+      fetchImpl,
+      token,
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(remoteJsonFileId)}?alt=media`
+    );
     try {
-      await trashDriveFileNow(targetId, { fetchImpl, tokenOverride: token });
-      await deleteDeletion(relPath);
-      if (remoteIdByPath.get(relPath) === targetId) {
-        remoteIdByPath.delete(relPath);
+      const parsed = JSON.parse(rawJson);
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('Root JSON value is not an object.');
       }
+      remoteSnapshot = {
+        items: Array.isArray(parsed.items) ? parsed.items : [],
+        tombstones: parsed.tombstones && typeof parsed.tombstones === 'object' ? parsed.tombstones : {},
+        folders: Array.isArray(parsed.folders) ? parsed.folders : [],
+      };
+    } catch (err) {
+      throw new Error(`Remote ${VAULT_JSON_FILENAME} is corrupted or invalid JSON: ${err.message}`);
+    }
+  }
+
+  // Step 3: Load local state and run deterministic two-device per-item LWW merge.
+  const localItems = await getAllItems();
+  const localTombstoneRows = await getAllTombstones();
+  const currentSettings = loadSettings();
+
+  const localTombstonesMap = {};
+  const localTombstoneDriveIdById = new Map();
+  for (const row of localTombstoneRows) {
+    if (!row?.id || !row?.deletedAt) continue;
+    localTombstonesMap[row.id] = row.deletedAt;
+    if (row.driveFileId) {
+      localTombstoneDriveIdById.set(row.id, row.driveFileId);
+    }
+  }
+
+  const remoteItemsById = new Map();
+  for (const raw of remoteSnapshot?.items || []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const norm = createItem(raw);
+    remoteItemsById.set(norm.id, norm);
+  }
+
+  const merged = mergeVaultSnapshots(
+    {
+      items: localItems,
+      tombstones: localTombstonesMap,
+      folders: currentSettings.customFolders || [],
+    },
+    remoteSnapshot
+  );
+
+  const mergedItemIds = new Set(merged.items.map((item) => item.id));
+
+  // Remove locally any items defeated by a newer remote tombstone.
+  for (const localItem of localItems) {
+    if (!mergedItemIds.has(localItem.id)) {
+      await deleteItem(localItem.id, { recordTombstone: false });
+      await deleteBlob(localItem.id);
+    }
+  }
+
+  // Step 4: Trash deleted attachment binaries on Google Drive.
+  let trashed = 0;
+  const trashCandidates = new Map(); // driveFileId -> tombstoneId
+
+  for (const [id, driveFileId] of localTombstoneDriveIdById.entries()) {
+    if (!mergedItemIds.has(id) && driveFileId) {
+      trashCandidates.set(driveFileId, id);
+    }
+  }
+  for (const deletedId of Object.keys(merged.tombstones)) {
+    if (mergedItemIds.has(deletedId)) continue;
+    const remoteDeleted = remoteItemsById.get(deletedId);
+    const remoteAttId = remoteDeleted?.attachment?.driveFileId || '';
+    if (remoteAttId && !trashCandidates.has(remoteAttId)) {
+      trashCandidates.set(remoteAttId, deletedId);
+    }
+  }
+
+  const failedTrashByTombstoneId = new Map();
+  for (const [attDriveId, tombId] of trashCandidates.entries()) {
+    report('Moving deleted attachment to Google Drive Trash…');
+    try {
+      await trashDriveFileNow(attDriveId, { fetchImpl, tokenOverride: token });
       trashed += 1;
     } catch (err) {
-      if (String(err?.message || '').includes('(404)')) {
-        await deleteDeletion(relPath);
-      } else {
-        warnings.push(`Failed to trash ${relPath}: ${err.message}`);
+      if (!String(err?.message || '').includes('(404)')) {
+        warnings.push(`Failed to trash deleted attachment (${attDriveId}): ${err.message}`);
+        failedTrashByTombstoneId.set(tombId, attDriveId);
       }
     }
   }
 
-  // Step 2: Pull from Drive into IndexedDB (incremental or full re-sync).
-  const existingDocs = await getAllDocuments();
-  const localByPath = new Map(existingDocs.map((d) => [d.relPath, d]));
-  const dirtyLocalByDriveId = new Map();
-  for (const doc of existingDocs) {
-    if (doc.dirty && doc.driveFileId) {
-      dirtyLocalByDriveId.set(doc.driveFileId, doc);
+  // Sync local tombstones store with merged & pruned tombstones.
+  for (const row of localTombstoneRows) {
+    if (!Object.prototype.hasOwnProperty.call(merged.tombstones, row.id)) {
+      await deleteTombstone(row.id);
+    }
+  }
+  for (const [id, deletedAt] of Object.entries(merged.tombstones)) {
+    await putTombstone({
+      id,
+      deletedAt,
+      driveFileId: failedTrashByTombstoneId.get(id) || '',
+    });
+  }
+
+  // Step 5: Privacy-scan dirty items & upload new binary attachments into `attachments/`.
+  const workingItems = merged.items.map((item) => ({
+    ...item,
+    tags: [...item.tags],
+    attachment: item.attachment ? { ...item.attachment } : null,
+  }));
+
+  for (const item of workingItems) {
+    if (!item.dirty) continue;
+    const findings = scanItemSensitive(item);
+    if (findings.length > 0 && !allowSensitive) {
+      blockedIds.add(item.id);
+      blockedSensitive.push({
+        id: item.id,
+        title: item.title,
+        folder: item.folder,
+        findings,
+      });
     }
   }
 
-  let pulled = 0;
-  let skipped = 0;
-  let pruned = 0;
-  const encoder = new TextEncoder();
+  for (const item of workingItems) {
+    if (blockedIds.has(item.id)) continue;
+    if ((item.kind === 'pdf' || item.kind === 'image') && item.attachment && !item.attachment.driveFileId) {
+      const blob = await getBlob(item.id);
+      if (!blob) {
+        warnings.push(`Skipped uploading attachment for "${item.title}": local binary blob missing.`);
+        continue;
+      }
+      report(`Uploading attachment ${item.attachment.fileName || item.title}…`);
+      try {
+        const ab = await blob.arrayBuffer();
+        const uploaded = await uploadMultipartBinary(fetchImpl, token, {
+          fileId: '',
+          name: item.attachment.fileName || `${item.id}`,
+          parentId: attachmentsFolderId,
+          mimeType: item.attachment.mimeType || blob.type || 'application/octet-stream',
+          bytes: new Uint8Array(ab),
+        });
+        item.attachment.driveFileId = uploaded.id || '';
+        item.attachment.size = uploaded.size != null ? Number(uploaded.size) : ab.byteLength;
+      } catch (err) {
+        warnings.push(`Failed to upload attachment "${item.attachment.fileName || item.title}": ${err.message}`);
+      }
+    }
+  }
 
-  for (const remote of remoteFiles) {
-    // Skip any remote file that is queued for deletion / just trashed.
-    if (deletedRelPaths.has(remote.relPath) || deletedDriveIds.has(remote.id)) {
+  // Step 6: Download missing (or `forceFullSync`) binary attachments into local `blobs` store.
+  for (const item of workingItems) {
+    if ((item.kind !== 'pdf' && item.kind !== 'image') || !item.attachment?.driveFileId) {
       continue;
     }
+    const existingBlob = await getBlob(item.id);
+    const shouldDownload = !existingBlob || (forceFullSync && !item.dirty);
+    if (!shouldDownload) continue;
 
-    // Preserve locally renamed/moved dirty Drive docs until Step 3 pushes them.
-    if (dirtyLocalByDriveId.has(remote.id)) {
-      skipped += 1;
-      continue;
-    }
-
-    const local = localByPath.get(remote.relPath);
-
-    // Preserve unsynced local edits so push handles them cleanly.
-    if (local && local.dirty) {
-      skipped += 1;
-      continue;
-    }
-
-    // Incremental skip if Drive modifiedTime and size match IndexedDB (bypassed on forceFullSync).
-    const sameModified =
-      Boolean(local && remote.modifiedTime) &&
-      local.driveModifiedTime === remote.modifiedTime;
-    const sameSize =
-      remote.size === null || Number(local?.size ?? -1) === Number(remote.size);
-
-    if (!forceFullSync && local && sameModified && sameSize) {
-      skipped += 1;
-      continue;
-    }
-
-    report(`Downloading ${remote.relPath}…`);
-
+    report(`Downloading attachment ${item.attachment.fileName || item.title}…`);
     try {
-      const mtimeMs = remote.modifiedTime ? Date.parse(remote.modifiedTime) || Date.now() : Date.now();
-      const mtimeDate = formatIsoDate(remote.modifiedTime);
-
-      if (remote.ext === '.txt' || remote.ext === '.md') {
-        const downloadUrl = remote.isGoogleDoc
-          ? `${DRIVE_API_BASE}/files/${encodeURIComponent(remote.id)}/export?mimeType=text%2Fplain`
-          : `${DRIVE_API_BASE}/files/${encodeURIComponent(remote.id)}?alt=media`;
-        const rawText = await driveTextRequest(fetchImpl, token, downloadUrl);
-        const size = remote.size ?? encoder.encode(rawText).byteLength;
-
-        const parsed = parsePlainNote(remote.relPath, rawText, mtimeMs, {
-          folder: remote.folder,
-          format: remote.ext,
-          size,
-          driveFileId: remote.id,
-          driveModifiedTime: remote.modifiedTime,
-          dirty: false,
-          source: 'drive',
-        });
-        const saved = await putDocument(parsed);
-        localByPath.set(remote.relPath, saved);
-        pulled += 1;
-      } else if (remote.ext === '.pdf') {
-        const downloadUrl = `${DRIVE_API_BASE}/files/${encodeURIComponent(remote.id)}?alt=media`;
-        const buffer = await driveBinaryRequest(fetchImpl, token, downloadUrl);
-        const blob = new Blob([buffer], { type: 'application/pdf' });
-        await putBlob(remote.relPath, blob);
-        const pdfText = await extractPdfTextFromBuffer(buffer);
-
-        const saved = await putDocument({
-          relPath: remote.relPath,
-          folder: remote.folder,
-          title: getTitleFromRelPath(remote.relPath),
-          tags: [],
-          format: '.pdf',
-          updated: mtimeDate,
-          summary: pdfText ? extractSummary(pdfText) : '(no embedded text)',
-          body: '',
-          pdfText,
-          size: remote.size ?? buffer.byteLength,
-          mtimeMs,
-          driveFileId: remote.id,
-          driveModifiedTime: remote.modifiedTime,
-          dirty: false,
-          source: 'drive',
-        });
-        localByPath.set(remote.relPath, saved);
-        pulled += 1;
-      } else if (SUPPORTED_IMAGE_EXTS.has(remote.ext)) {
-        const downloadUrl = `${DRIVE_API_BASE}/files/${encodeURIComponent(remote.id)}?alt=media`;
-        const buffer = await driveBinaryRequest(fetchImpl, token, downloadUrl);
-        const mimeType = EXT_TO_MIME[remote.ext] || remote.mimeType || 'application/octet-stream';
-        const blob = new Blob([buffer], { type: mimeType });
-        await putBlob(remote.relPath, blob);
-
-        const saved = await putDocument({
-          relPath: remote.relPath,
-          folder: remote.folder,
-          title: getTitleFromRelPath(remote.relPath),
-          tags: [],
-          format: remote.ext,
-          updated: mtimeDate,
-          summary: 'Image attachment',
-          body: '',
-          pdfText: '',
-          size: remote.size ?? buffer.byteLength,
-          mtimeMs,
-          driveFileId: remote.id,
-          driveModifiedTime: remote.modifiedTime,
-          dirty: false,
-          source: 'drive',
-        });
-        localByPath.set(remote.relPath, saved);
-        pulled += 1;
+      const buffer = await driveBinaryRequest(
+        fetchImpl,
+        token,
+        `${DRIVE_API_BASE}/files/${encodeURIComponent(item.attachment.driveFileId)}?alt=media`
+      );
+      const blob = new Blob([buffer], {
+        type: item.attachment.mimeType || 'application/octet-stream',
+      });
+      await putBlob(item.id, blob);
+      if (item.kind === 'pdf' && !item.attachment.extractedText) {
+        const extracted = await extractPdfTextFromBuffer(buffer);
+        if (extracted) {
+          item.attachment.extractedText = extracted;
+        }
       }
     } catch (err) {
-      warnings.push(`Failed to download ${remote.relPath}: ${err.message}`);
+      warnings.push(
+        `Failed to download attachment "${item.attachment.fileName || item.title}": ${err.message}`
+      );
     }
   }
 
-  // On forceFullSync, prune clean Drive-sourced local docs that no longer exist on Drive.
-  if (forceFullSync) {
-    const liveRemotePaths = new Set();
-    const liveRemoteIds = new Set();
-    for (const remote of remoteFiles) {
-      if (deletedRelPaths.has(remote.relPath) || deletedDriveIds.has(remote.id)) {
-        continue;
-      }
-      liveRemotePaths.add(remote.relPath);
-      liveRemoteIds.add(remote.id);
-    }
-
-    for (const doc of existingDocs) {
-      if (doc.dirty || doc.source !== 'drive') continue;
-      const existsByPath = liveRemotePaths.has(doc.relPath);
-      const existsById = Boolean(doc.driveFileId) && liveRemoteIds.has(doc.driveFileId);
-      if (!existsByPath && !existsById) {
-        await deleteDocument(doc.relPath);
-        await deleteBlob(doc.relPath);
-        localByPath.delete(doc.relPath);
-        pruned += 1;
-      }
-    }
-  }
-
-  // Step 3: Push locally modified (`dirty: true`) notes & attachments (including in-place rename & folder move).
-  const currentDocs = await getAllDocuments();
-  const dirtyDocs = currentDocs.filter((doc) => doc.dirty);
+  // Step 7: Build outbound `cdp-brain.json` and upload in 1 single multipart call.
   let pushed = 0;
-  const blockedSensitive = [];
-
-  for (const doc of dirtyDocs) {
-    const filename = doc.relPath.split('/').pop();
-    const ext = (doc.format || getFileExtension(filename) || '.txt').toLowerCase();
-
-    if (ext === '.txt' || ext === '.md') {
-      const content = String(doc.body ?? '');
-
-      const findings = scanSensitive(content, doc.relPath);
-      if (findings.length > 0 && !allowSensitive) {
-        blockedSensitive.push({
-          relPath: doc.relPath,
-          title: doc.title,
-          findings,
-        });
-        continue;
+  const outboundItems = [];
+  for (const item of workingItems) {
+    if (blockedIds.has(item.id)) {
+      const prevRemote = remoteItemsById.get(item.id);
+      if (prevRemote) {
+        outboundItems.push(toPortableRemoteItem(prevRemote));
       }
-
-      report(`Uploading ${doc.relPath}…`);
-      const parentId = await ensureFolderPath(
-        fetchImpl,
-        token,
-        doc.folder,
-        folderIdByPath
-      );
-      const targetFileId = doc.driveFileId || remoteIdByPath.get(doc.relPath) || '';
-      const oldParentId = targetFileId ? remoteParentById.get(targetFileId) || '' : '';
-      const uploaded = await uploadMultipartText(fetchImpl, token, {
-        fileId: targetFileId,
-        name: filename,
-        parentId,
-        oldParentId,
-        mimeType: ext === '.md' ? 'text/markdown' : 'text/plain',
-        content,
-      });
-
-      const resolvedId = uploaded.id || targetFileId;
-      if (resolvedId) {
-        remoteParentById.set(resolvedId, parentId);
-      }
-      const contentBytes = encoder.encode(content).byteLength;
-      await putDocument({
-        ...doc,
-        dirty: false,
-        source: 'drive',
-        driveFileId: resolvedId,
-        driveModifiedTime: uploaded.modifiedTime || new Date().toISOString(),
-        size: uploaded.size != null ? Number(uploaded.size) : contentBytes,
-      });
-      pushed += 1;
-    } else {
-      const blob = await getBlob(doc.relPath);
-      if (!blob) {
-        warnings.push(`Skipped pushing ${doc.relPath}: local binary blob not found.`);
-        continue;
-      }
-
-      const findings = scanSensitive(doc.pdfText || '', doc.relPath);
-      if (findings.length > 0 && !allowSensitive) {
-        blockedSensitive.push({
-          relPath: doc.relPath,
-          title: doc.title,
-          findings,
-        });
-        continue;
-      }
-
-      report(`Uploading ${doc.relPath}…`);
-      const parentId = await ensureFolderPath(
-        fetchImpl,
-        token,
-        doc.folder,
-        folderIdByPath
-      );
-      const targetFileId = doc.driveFileId || remoteIdByPath.get(doc.relPath) || '';
-      const oldParentId = targetFileId ? remoteParentById.get(targetFileId) || '' : '';
-      const ab = await blob.arrayBuffer();
-      const uploaded = await uploadMultipartBinary(fetchImpl, token, {
-        fileId: targetFileId,
-        name: filename,
-        parentId,
-        oldParentId,
-        mimeType: EXT_TO_MIME[ext] || blob.type || 'application/octet-stream',
-        bytes: new Uint8Array(ab),
-      });
-
-      const resolvedId = uploaded.id || targetFileId;
-      if (resolvedId) {
-        remoteParentById.set(resolvedId, parentId);
-      }
-      await putDocument({
-        ...doc,
-        dirty: false,
-        source: 'drive',
-        driveFileId: resolvedId,
-        driveModifiedTime: uploaded.modifiedTime || new Date().toISOString(),
-        size: uploaded.size != null ? Number(uploaded.size) : ab.byteLength,
-      });
+      continue;
+    }
+    if (item.dirty) {
       pushed += 1;
     }
-  }
-
-  // Step 4: Regenerate and upload `_index.md` as genuine raw `text/markdown`.
-  let indexSynced = false;
-  if (syncIndexMd) {
-    report('Updating _index.md in Google Drive…');
-    const latestDocs = await getAllDocuments();
-    const indexContent = renderIndexMarkdown(latestDocs);
-    await uploadMultipartText(fetchImpl, token, {
-      fileId: remoteIndexFileId,
-      name: INDEX_FILENAME,
-      parentId: rootFolderId,
-      mimeType: 'text/markdown',
-      content: indexContent,
-    });
-    indexSynced = true;
+    outboundItems.push(toPortableRemoteItem(item));
   }
 
   const syncedAt = new Date().toISOString();
-  saveSettings({ lastSyncAt: syncedAt, vaultFolderId: rootFolderId });
+  const needsRemoteUpload = snapshotsDiffer(
+    remoteSnapshot,
+    outboundItems,
+    merged.tombstones,
+    merged.folders
+  );
+
+  let resolvedJsonFileId = remoteJsonFileId;
+  if (needsRemoteUpload) {
+    report(`Uploading ${VAULT_JSON_FILENAME}…`);
+    const payload = {
+      schemaVersion: VAULT_SCHEMA_VERSION,
+      updatedAt: syncedAt,
+      folders: merged.folders,
+      items: outboundItems,
+      tombstones: merged.tombstones,
+    };
+    const uploadedJson = await uploadMultipartJson(fetchImpl, token, {
+      fileId: remoteJsonFileId,
+      name: VAULT_JSON_FILENAME,
+      parentId: rootFolderId,
+      content: JSON.stringify(payload, null, 2),
+    });
+    resolvedJsonFileId = uploadedJson.id || remoteJsonFileId;
+  }
+
+  // Step 8: Persist merged items & settings locally.
+  for (const item of workingItems) {
+    if (blockedIds.has(item.id)) {
+      await putItem({ ...item, dirty: true });
+    } else {
+      await putItem({ ...item, dirty: false, source: 'drive' });
+    }
+  }
+
+  saveSettings({
+    vaultFolderId: rootFolderId,
+    vaultFolderName: folderName,
+    vaultJsonFileId: resolvedJsonFileId,
+    lastSyncAt: syncedAt,
+    customFolders: merged.folders,
+  });
+
   report('Sync complete.');
 
   return {
     folderId: rootFolderId,
     folderName,
-    pulled,
-    skipped,
+    vaultJsonFileId: resolvedJsonFileId,
+    pulled: merged.stats.pulled + merged.stats.updated,
     pushed,
     trashed,
-    pruned,
+    deletedLocally: merged.stats.deletedLocally,
     blockedSensitive,
-    indexSynced,
     warnings,
     syncedAt,
   };

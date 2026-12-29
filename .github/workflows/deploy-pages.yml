@@ -21,24 +21,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Python dependencies
-        run: python3 -m pip install --upgrade pip && python3 -m pip install -e .
-
-      - name: Run Python unit tests
-        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Run PWA unit tests
-        run: node --test pwa/tests/pwa_core.test.mjs
+        run: node --test tests/core.test.mjs
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

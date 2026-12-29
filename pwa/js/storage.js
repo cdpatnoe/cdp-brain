@@ -1,6 +1,6 @@
 /**
- * Offline-first IndexedDB storage (`CDPBrainDB`) and non-secret settings store
- * for cdp-brain PWA.
+ * Offline-first IndexedDB storage (`CDPBrainDB` v3) and non-secret settings
+ * store for cdp-brain PWA (`cdp-brain.json` + `attachments/`).
  *
  * Security invariant: OAuth access tokens are NEVER persisted to `localStorage`
  * or `IndexedDB`. Only non-secret UI/sync preferences live in `localStorage`.
@@ -9,13 +9,23 @@
  * unavailable (e.g., Node.js unit tests). Zero external dependencies.
  */
 
-import { getTitleFromRelPath, parsePlainNote } from './notes.js';
+import {
+  DEFAULT_FOLDERS,
+  VAULT_SCHEMA_VERSION,
+  createItem,
+  normalizeFolder,
+  normalizeTags,
+  stripControlChars,
+} from './model.js';
 
 const DB_NAME = 'CDPBrainDB';
-const DB_VERSION = 2;
-const STORE_DOCUMENTS = 'documents';
+const DB_VERSION = 3;
+const STORE_ITEMS = 'items';
 const STORE_BLOBS = 'blobs';
-const STORE_DELETIONS = 'deletions';
+const STORE_TOMBSTONES = 'tombstones';
+const LEGACY_STORE_DOCUMENTS = 'documents';
+const LEGACY_STORE_DELETIONS = 'deletions';
+
 const SETTINGS_KEY = 'cdp_brain_settings_v1';
 const LEGACY_SETTINGS_KEY = 'refvault_pwa_settings_v1';
 
@@ -23,18 +33,29 @@ const DEFAULT_SETTINGS = Object.freeze({
   googleClientId: '',
   vaultFolderName: 'cdp-brain',
   vaultFolderId: '',
+  vaultJsonFileId: '',
   theme: 'system',
   lastSyncAt: '',
-  syncIndexMd: true,
   customFolders: Object.freeze([]),
 });
 
 const ALLOWED_THEMES = new Set(['system', 'light', 'dark']);
 
+const LEGACY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic']);
+const EXT_TO_MIME = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.heic': 'image/heic',
+};
+
 // In-memory fallbacks used only in non-browser environments (e.g. Node tests).
-const memoryDocs = new Map();
+const memoryItems = new Map();
 const memoryBlobs = new Map();
-const memoryDeletions = new Map();
+const memoryTombstones = new Map();
 let memorySettingsJson = null;
 let cachedDbPromise = null;
 
@@ -50,60 +71,23 @@ function hasLocalStorage() {
   }
 }
 
-function validateRelPath(relPath) {
-  if (typeof relPath !== 'string' || !relPath.trim()) {
-    throw new Error('Document relPath must be a non-empty string.');
-  }
-  if (relPath.includes('\\') || relPath.startsWith('/') || /[\x00-\x1f\x7f]/.test(relPath)) {
-    throw new Error(`Invalid relPath: ${relPath}`);
-  }
-  const segments = relPath.split('/');
-  for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.')) {
-      throw new Error(`Forbidden path segment in relPath: ${relPath}`);
-    }
-  }
-  return relPath;
-}
-
-function deriveFolderFromRelPath(relPath) {
-  const idx = relPath.lastIndexOf('/');
-  return idx === -1 ? '/' : relPath.slice(0, idx);
-}
-
-function normalizeDocRecord(doc) {
-  if (!doc || typeof doc !== 'object') {
-    throw new Error('Document record must be an object.');
-  }
-  const relPath = validateRelPath(doc.relPath);
-  const folder = typeof doc.folder === 'string' && doc.folder.trim()
-    ? doc.folder.trim()
-    : deriveFolderFromRelPath(relPath);
-  const tags = Array.isArray(doc.tags)
-    ? doc.tags.map((t) => String(t ?? '').replace(/^#+/, '').trim()).filter(Boolean)
-    : [];
-  const source =
-    doc.source === 'drive' || doc.source === 'starter' || doc.source === 'local'
-      ? doc.source
-      : 'local';
-
+function cloneItem(item) {
   return {
-    relPath,
-    folder,
-    title: String(doc.title ?? '').trim() || getTitleFromRelPath(relPath) || relPath.split('/').pop(),
-    tags,
-    format: String(doc.format ?? '.txt').toLowerCase(),
-    updated: String(doc.updated ?? new Date().toISOString().slice(0, 10)),
-    summary: String(doc.summary ?? ''),
-    body: String(doc.body ?? ''),
-    pdfText: String(doc.pdfText ?? ''),
-    size: Number.isFinite(Number(doc.size)) ? Number(doc.size) : 0,
-    mtimeMs: Number.isFinite(Number(doc.mtimeMs)) ? Number(doc.mtimeMs) : Date.now(),
-    driveFileId: doc.driveFileId ? String(doc.driveFileId) : '',
-    driveModifiedTime: doc.driveModifiedTime ? String(doc.driveModifiedTime) : '',
-    dirty: Boolean(doc.dirty),
-    source,
+    ...item,
+    tags: Array.isArray(item.tags) ? [...item.tags] : [],
+    attachment: item.attachment ? { ...item.attachment } : null,
   };
+}
+
+function validateId(id, label = 'Item id') {
+  if (typeof id !== 'string' || !id.trim()) {
+    throw new Error(`${label} must be a non-empty string.`);
+  }
+  const clean = stripControlChars(id).trim();
+  if (!clean) {
+    throw new Error(`${label} must be a non-empty string.`);
+  }
+  return clean;
 }
 
 function requestToPromise(request) {
@@ -122,7 +106,7 @@ function transactionDone(tx) {
 }
 
 /**
- * Open (or upgrade) the `CDPBrainDB` IndexedDB database (version 2).
+ * Open (or upgrade) the `CDPBrainDB` IndexedDB database (version 3).
  * Returns `null` when running in an environment without `indexedDB`.
  *
  * @returns {Promise<IDBDatabase | null>}
@@ -139,14 +123,31 @@ export function openVaultDB() {
     const req = globalThis.indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = (event) => {
       const db = event.target.result;
-      if (!db.objectStoreNames.contains(STORE_DOCUMENTS)) {
-        db.createObjectStore(STORE_DOCUMENTS, { keyPath: 'relPath' });
+      const tx = event.target.transaction;
+
+      if (!db.objectStoreNames.contains(STORE_ITEMS)) {
+        db.createObjectStore(STORE_ITEMS, { keyPath: 'id' });
       }
-      if (!db.objectStoreNames.contains(STORE_BLOBS)) {
-        db.createObjectStore(STORE_BLOBS, { keyPath: 'relPath' });
+
+      if (db.objectStoreNames.contains(STORE_BLOBS)) {
+        const existingBlobStore = tx.objectStore(STORE_BLOBS);
+        if (existingBlobStore.keyPath !== 'id') {
+          db.deleteObjectStore(STORE_BLOBS);
+          db.createObjectStore(STORE_BLOBS, { keyPath: 'id' });
+        }
+      } else {
+        db.createObjectStore(STORE_BLOBS, { keyPath: 'id' });
       }
-      if (!db.objectStoreNames.contains(STORE_DELETIONS)) {
-        db.createObjectStore(STORE_DELETIONS, { keyPath: 'relPath' });
+
+      if (!db.objectStoreNames.contains(STORE_TOMBSTONES)) {
+        db.createObjectStore(STORE_TOMBSTONES, { keyPath: 'id' });
+      }
+
+      if (db.objectStoreNames.contains(LEGACY_STORE_DOCUMENTS)) {
+        db.deleteObjectStore(LEGACY_STORE_DOCUMENTS);
+      }
+      if (db.objectStoreNames.contains(LEGACY_STORE_DELETIONS)) {
+        db.deleteObjectStore(LEGACY_STORE_DELETIONS);
       }
     };
     req.onsuccess = () => {
@@ -166,116 +167,133 @@ export function openVaultDB() {
 }
 
 /**
- * Retrieve all stored document records.
+ * Retrieve all stored vault items.
  *
- * @returns {Promise<Array<object>>}
+ * @returns {Promise<Array<ReturnType<typeof createItem>>>}
  */
-export async function getAllDocuments() {
+export async function getAllItems() {
   const db = await openVaultDB();
   if (!db) {
-    return Array.from(memoryDocs.values()).map((d) => ({ ...d, tags: [...d.tags] }));
+    return Array.from(memoryItems.values()).map(cloneItem);
   }
-  const tx = db.transaction(STORE_DOCUMENTS, 'readonly');
-  const store = tx.objectStore(STORE_DOCUMENTS);
-  const rows = await requestToPromise(store.getAll());
-  return Array.isArray(rows) ? rows : [];
+  const tx = db.transaction(STORE_ITEMS, 'readonly');
+  const rows = await requestToPromise(tx.objectStore(STORE_ITEMS).getAll());
+  return Array.isArray(rows) ? rows.map((row) => createItem(row)) : [];
 }
 
 /**
- * Retrieve a single document record by `relPath`, or `null` if absent.
+ * Retrieve a single vault item by `id`, or `null` if absent.
  *
- * @param {string} relPath
- * @returns {Promise<object | null>}
+ * @param {string} id
+ * @returns {Promise<ReturnType<typeof createItem> | null>}
  */
-export async function getDocument(relPath) {
-  if (typeof relPath !== 'string' || !relPath) return null;
+export async function getItem(id) {
+  if (typeof id !== 'string' || !id.trim()) return null;
+  const cleanId = id.trim();
   const db = await openVaultDB();
   if (!db) {
-    const existing = memoryDocs.get(relPath);
-    return existing ? { ...existing, tags: [...existing.tags] } : null;
+    const existing = memoryItems.get(cleanId);
+    return existing ? cloneItem(existing) : null;
   }
-  const tx = db.transaction(STORE_DOCUMENTS, 'readonly');
-  const store = tx.objectStore(STORE_DOCUMENTS);
-  const row = await requestToPromise(store.get(relPath));
-  return row ?? null;
+  const tx = db.transaction(STORE_ITEMS, 'readonly');
+  const row = await requestToPromise(tx.objectStore(STORE_ITEMS).get(cleanId));
+  return row ? createItem(row) : null;
 }
 
 /**
- * Insert or update a document record in `documents`.
+ * Insert or update a normalized `ItemRecord` in the `items` store.
  *
- * @param {object} doc
- * @returns {Promise<object>}
+ * @param {object} item
+ * @returns {Promise<ReturnType<typeof createItem>>}
  */
-export async function putDocument(doc) {
-  const normalized = normalizeDocRecord(doc);
+export async function putItem(item) {
+  if (!item || typeof item !== 'object') {
+    throw new Error('Item record must be an object.');
+  }
+  const normalized = createItem(item);
   const db = await openVaultDB();
   if (!db) {
-    memoryDocs.set(normalized.relPath, { ...normalized, tags: [...normalized.tags] });
-    return normalized;
+    memoryItems.set(normalized.id, cloneItem(normalized));
+    return cloneItem(normalized);
   }
-  const tx = db.transaction(STORE_DOCUMENTS, 'readwrite');
-  const store = tx.objectStore(STORE_DOCUMENTS);
-  store.put(normalized);
+  const tx = db.transaction(STORE_ITEMS, 'readwrite');
+  tx.objectStore(STORE_ITEMS).put(normalized);
   await transactionDone(tx);
-  return normalized;
+  return cloneItem(normalized);
 }
 
 /**
- * Delete a document record by `relPath`.
+ * Delete an item by `id`, optionally recording a deletion tombstone (including
+ * any attached `driveFileId` so Google Drive sync trashes the remote binary).
  *
- * @param {string} relPath
- * @returns {Promise<void>}
+ * @param {string} id
+ * @param {{ recordTombstone?: boolean }} [options={}]
+ * @returns {Promise<boolean>}
  */
-export async function deleteDocument(relPath) {
-  if (typeof relPath !== 'string' || !relPath) return;
+export async function deleteItem(id, { recordTombstone = true } = {}) {
+  if (typeof id !== 'string' || !id.trim()) return false;
+  const cleanId = id.trim();
+  const existing = await getItem(cleanId);
+  const driveFileId = existing?.attachment?.driveFileId || '';
+  const deletedAt = new Date().toISOString();
+
   const db = await openVaultDB();
   if (!db) {
-    memoryDocs.delete(relPath);
-    return;
+    const existed = memoryItems.delete(cleanId);
+    if (recordTombstone && existed) {
+      memoryTombstones.set(cleanId, { id: cleanId, deletedAt, driveFileId });
+    }
+    return existed;
   }
-  const tx = db.transaction(STORE_DOCUMENTS, 'readwrite');
-  tx.objectStore(STORE_DOCUMENTS).delete(relPath);
+
+  const stores = recordTombstone && existing ? [STORE_ITEMS, STORE_TOMBSTONES] : [STORE_ITEMS];
+  const tx = db.transaction(stores, 'readwrite');
+  tx.objectStore(STORE_ITEMS).delete(cleanId);
+  if (recordTombstone && existing) {
+    tx.objectStore(STORE_TOMBSTONES).put({ id: cleanId, deletedAt, driveFileId });
+  }
   await transactionDone(tx);
+  return Boolean(existing);
 }
 
 /**
- * Retrieve a stored binary attachment (`Blob`) by `relPath`, or `null` if absent.
+ * Retrieve a stored binary attachment (`Blob`) by item `id`, or `null` if absent.
  *
- * @param {string} relPath
+ * @param {string} id
  * @returns {Promise<Blob | null>}
  */
-export async function getBlob(relPath) {
-  if (typeof relPath !== 'string' || !relPath) return null;
+export async function getBlob(id) {
+  if (typeof id !== 'string' || !id.trim()) return null;
+  const cleanId = id.trim();
   const db = await openVaultDB();
   if (!db) {
-    return memoryBlobs.get(relPath) ?? null;
+    return memoryBlobs.get(cleanId) ?? null;
   }
   const tx = db.transaction(STORE_BLOBS, 'readonly');
-  const record = await requestToPromise(tx.objectStore(STORE_BLOBS).get(relPath));
-  if (!record) return null;
-  return record.blob ?? null;
+  const record = await requestToPromise(tx.objectStore(STORE_BLOBS).get(cleanId));
+  return record?.blob ?? null;
 }
 
 /**
- * Store a binary attachment (`Blob`, `ArrayBuffer`, or `Uint8Array`) under `relPath`.
+ * Store a binary attachment (`Blob`, `ArrayBuffer`, or `Uint8Array`) keyed by item `id`.
  *
- * @param {string} relPath
+ * @param {string} id
  * @param {Blob | ArrayBuffer | Uint8Array} blob
  * @returns {Promise<void>}
  */
-export async function putBlob(relPath, blob) {
-  const validPath = validateRelPath(relPath);
+export async function putBlob(id, blob) {
+  const cleanId = validateId(id, 'Blob id');
   const normalizedBlob =
     blob instanceof Blob ? blob : new Blob([blob], { type: 'application/octet-stream' });
 
   const db = await openVaultDB();
   if (!db) {
-    memoryBlobs.set(validPath, normalizedBlob);
+    memoryBlobs.set(cleanId, normalizedBlob);
     return;
   }
   const tx = db.transaction(STORE_BLOBS, 'readwrite');
   tx.objectStore(STORE_BLOBS).put({
-    relPath: validPath,
+    id: cleanId,
     blob: normalizedBlob,
     mimeType: normalizedBlob.type || 'application/octet-stream',
     size: normalizedBlob.size,
@@ -285,204 +303,189 @@ export async function putBlob(relPath, blob) {
 }
 
 /**
- * Delete a stored binary attachment by `relPath`.
+ * Delete a stored binary attachment by item `id`.
  *
- * @param {string} relPath
+ * @param {string} id
  * @returns {Promise<void>}
  */
-export async function deleteBlob(relPath) {
-  if (typeof relPath !== 'string' || !relPath) return;
+export async function deleteBlob(id) {
+  if (typeof id !== 'string' || !id.trim()) return;
+  const cleanId = id.trim();
   const db = await openVaultDB();
   if (!db) {
-    memoryBlobs.delete(relPath);
+    memoryBlobs.delete(cleanId);
     return;
   }
   const tx = db.transaction(STORE_BLOBS, 'readwrite');
-  tx.objectStore(STORE_BLOBS).delete(relPath);
+  tx.objectStore(STORE_BLOBS).delete(cleanId);
   await transactionDone(tx);
 }
 
 /**
- * Record a deletion tombstone so the next Google Drive sync moves the remote
- * file into Google Drive Trash.
+ * Retrieve all stored deletion tombstones.
  *
- * @param {{ relPath: string, driveFileId?: string, deletedAt?: string }} entry
- * @returns {Promise<{ relPath: string, driveFileId: string, deletedAt: string }>}
+ * @returns {Promise<Array<{ id: string, deletedAt: string, driveFileId: string }>>}
  */
-export async function putDeletion({
-  relPath,
-  driveFileId = '',
+export async function getAllTombstones() {
+  const db = await openVaultDB();
+  if (!db) {
+    return Array.from(memoryTombstones.values()).map((r) => ({ ...r }));
+  }
+  const tx = db.transaction(STORE_TOMBSTONES, 'readonly');
+  const rows = await requestToPromise(tx.objectStore(STORE_TOMBSTONES).getAll());
+  return Array.isArray(rows)
+    ? rows.map((r) => ({
+        id: String(r.id || ''),
+        deletedAt: String(r.deletedAt || ''),
+        driveFileId: String(r.driveFileId || ''),
+      }))
+    : [];
+}
+
+/**
+ * Record or update a deletion tombstone.
+ *
+ * @param {{ id: string, deletedAt?: string, driveFileId?: string }} entry
+ * @returns {Promise<{ id: string, deletedAt: string, driveFileId: string }>}
+ */
+export async function putTombstone({
+  id,
   deletedAt = new Date().toISOString(),
+  driveFileId = '',
 } = {}) {
-  const validPath = validateRelPath(relPath);
+  const cleanId = validateId(id, 'Tombstone id');
+  const parsedTs = typeof deletedAt === 'string' ? Date.parse(deletedAt) : NaN;
   const record = {
-    relPath: validPath,
-    driveFileId: driveFileId ? String(driveFileId).trim() : '',
-    deletedAt:
-      typeof deletedAt === 'string' && deletedAt.trim()
-        ? deletedAt.trim()
-        : new Date().toISOString(),
+    id: cleanId,
+    deletedAt: Number.isFinite(parsedTs)
+      ? new Date(parsedTs).toISOString()
+      : new Date().toISOString(),
+    driveFileId: typeof driveFileId === 'string' ? driveFileId.trim() : '',
   };
 
   const db = await openVaultDB();
   if (!db) {
-    memoryDeletions.set(validPath, { ...record });
-    return record;
+    memoryTombstones.set(cleanId, { ...record });
+    return { ...record };
   }
-  const tx = db.transaction(STORE_DELETIONS, 'readwrite');
-  tx.objectStore(STORE_DELETIONS).put(record);
+  const tx = db.transaction(STORE_TOMBSTONES, 'readwrite');
+  tx.objectStore(STORE_TOMBSTONES).put(record);
   await transactionDone(tx);
-  return record;
+  return { ...record };
 }
 
 /**
- * Retrieve all pending deletion tombstones.
+ * Delete a tombstone by item `id`.
  *
- * @returns {Promise<Array<{ relPath: string, driveFileId: string, deletedAt: string }>>}
- */
-export async function getAllDeletions() {
-  const db = await openVaultDB();
-  if (!db) {
-    return Array.from(memoryDeletions.values()).map((r) => ({ ...r }));
-  }
-  const tx = db.transaction(STORE_DELETIONS, 'readonly');
-  const rows = await requestToPromise(tx.objectStore(STORE_DELETIONS).getAll());
-  return Array.isArray(rows) ? rows : [];
-}
-
-/**
- * Remove a processed deletion tombstone by `relPath`.
- *
- * @param {string} relPath
+ * @param {string} id
  * @returns {Promise<void>}
  */
-export async function deleteDeletion(relPath) {
-  if (typeof relPath !== 'string' || !relPath) return;
+export async function deleteTombstone(id) {
+  if (typeof id !== 'string' || !id.trim()) return;
+  const cleanId = id.trim();
   const db = await openVaultDB();
   if (!db) {
-    memoryDeletions.delete(relPath);
+    memoryTombstones.delete(cleanId);
     return;
   }
-  const tx = db.transaction(STORE_DELETIONS, 'readwrite');
-  tx.objectStore(STORE_DELETIONS).delete(relPath);
+  const tx = db.transaction(STORE_TOMBSTONES, 'readwrite');
+  tx.objectStore(STORE_TOMBSTONES).delete(cleanId);
   await transactionDone(tx);
 }
 
 /**
- * Rename and/or move a document (and any matching binary blob) to `newRelPath`.
+ * Toggle the `favourite` boolean flag on an item in place, updating `updatedAt`
+ * and marking `dirty: true` so it syncs across devices.
  *
- * Validates `newRelPath`, rejects collisions with existing documents, marks the
- * moved record `dirty: true` while preserving its `driveFileId` so Google Drive
- * moves/renames in place, and clears any stale tombstone for `newRelPath`.
- *
- * @param {string} oldRelPath
- * @param {string} newRelPath
- * @returns {Promise<object>}
+ * @param {string} id
+ * @returns {Promise<ReturnType<typeof createItem> | null>}
  */
-export async function renameDocument(oldRelPath, newRelPath) {
-  const validOldPath = validateRelPath(oldRelPath);
-  const validNewPath = validateRelPath(newRelPath);
-
-  const existing = await getDocument(validOldPath);
+export async function toggleFavourite(id) {
+  const existing = await getItem(id);
   if (!existing) {
-    throw new Error(`Document not found: ${validOldPath}`);
+    return null;
   }
-
-  if (validNewPath !== validOldPath) {
-    const allDocs = await getAllDocuments();
-    const targetLower = validNewPath.toLowerCase();
-    const collision = allDocs.find(
-      (doc) =>
-        doc.relPath !== validOldPath &&
-        (doc.relPath === validNewPath || doc.relPath.toLowerCase() === targetLower)
-    );
-    if (collision) {
-      throw new Error(`A document already exists at "${validNewPath}".`);
-    }
-  }
-
-  const now = Date.now();
-  const today = new Date(now).toISOString().slice(0, 10);
-  const updatedDoc = normalizeDocRecord({
+  return putItem({
     ...existing,
-    relPath: validNewPath,
-    folder: deriveFolderFromRelPath(validNewPath),
-    title: getTitleFromRelPath(validNewPath),
-    mtimeMs: now,
-    updated: today,
+    favourite: !existing.favourite,
+    updatedAt: new Date().toISOString(),
     dirty: true,
   });
-
-  const db = await openVaultDB();
-  if (!db) {
-    if (validNewPath !== validOldPath) {
-      memoryDocs.delete(validOldPath);
-      if (memoryBlobs.has(validOldPath)) {
-        const blob = memoryBlobs.get(validOldPath);
-        memoryBlobs.delete(validOldPath);
-        memoryBlobs.set(validNewPath, blob);
-      }
-    }
-    memoryDocs.set(validNewPath, { ...updatedDoc, tags: [...updatedDoc.tags] });
-    memoryDeletions.delete(validNewPath);
-    return updatedDoc;
-  }
-
-  let existingBlobRecord = null;
-  if (validNewPath !== validOldPath) {
-    const readTx = db.transaction(STORE_BLOBS, 'readonly');
-    existingBlobRecord = await requestToPromise(readTx.objectStore(STORE_BLOBS).get(validOldPath));
-  }
-
-  const tx = db.transaction([STORE_DOCUMENTS, STORE_BLOBS, STORE_DELETIONS], 'readwrite');
-  const docStore = tx.objectStore(STORE_DOCUMENTS);
-  const blobStore = tx.objectStore(STORE_BLOBS);
-  const delStore = tx.objectStore(STORE_DELETIONS);
-
-  if (validNewPath !== validOldPath) {
-    docStore.delete(validOldPath);
-    if (existingBlobRecord) {
-      blobStore.put({
-        ...existingBlobRecord,
-        relPath: validNewPath,
-        updatedAt: now,
-      });
-      blobStore.delete(validOldPath);
-    }
-  }
-  docStore.put(updatedDoc);
-  delStore.delete(validNewPath);
-  await transactionDone(tx);
-
-  return updatedDoc;
 }
 
-function buildStarterNotes() {
+/**
+ * Update an item's `title`, `folder`, and/or `tags` in place on the same `id`,
+ * bumping `updatedAt` and marking `dirty: true`.
+ *
+ * @param {string} id
+ * @param {{ title?: string, folder?: string, tags?: string | string[] }} [updates={}]
+ * @returns {Promise<ReturnType<typeof createItem>>}
+ */
+export async function moveOrRenameItem(id, { title, folder, tags } = {}) {
+  const existing = await getItem(id);
+  if (!existing) {
+    throw new Error(`Item not found: ${id}`);
+  }
+
+  let nextTitle = existing.title;
+  if (title !== undefined) {
+    const cleanedTitle = stripControlChars(String(title ?? '')).trim();
+    if (!cleanedTitle) {
+      throw new Error('Item title cannot be empty.');
+    }
+    nextTitle = cleanedTitle;
+  }
+
+  const nextFolder = folder !== undefined ? normalizeFolder(folder) : existing.folder;
+  const nextTags = tags !== undefined ? normalizeTags(tags) : existing.tags;
+
+  return putItem({
+    ...existing,
+    title: nextTitle,
+    folder: nextFolder,
+    tags: nextTags,
+    updatedAt: new Date().toISOString(),
+    dirty: true,
+  });
+}
+
+function buildStarterItems(nowIso) {
   return [
     {
-      relPath: 'README.txt',
-      raw: [
-        'cdp-brain is a lightweight, offline-first personal brain backed by plain .txt notes, original PDFs, images, and optional Google Drive sync.',
+      id: 'starter-welcome',
+      kind: 'note',
+      title: 'Welcome to cdp-brain',
+      folder: '/',
+      tags: ['guide', 'setup'],
+      favourite: false,
+      body: [
+        'cdp-brain is a lightweight, offline-first personal brain for notes, PDFs, and images with fast single-file Google Drive sync.',
         '',
         'Folder Layout:',
-        '- Home/ — Appliance manuals, paint codes, warranties, and maintenance checklists.',
-        '- Travel/ — Packing lists, rail tickets, itineraries, and loyalty notes.',
-        '- Taxes/ — Filing deadlines, expense checklists, and yearly summaries.',
-        '- Personal IDs/ — Optional non-secret membership references. Keep logins and government IDs in a dedicated manager.',
+        '- Home — Appliance manuals, paint codes, warranties, and maintenance checklists.',
+        '- Travel — Packing lists, rail tickets, itineraries, and loyalty notes.',
+        '- Taxes — Filing deadlines, expense checklists, and yearly summaries.',
+        '- Personal IDs — Optional non-secret membership references. Keep logins and government IDs in a dedicated manager.',
         '',
-        'How It Works:',
-        '- Filename is the note title (e.g. Boiler Manual Notes.txt).',
-        '- Folder is the category, and file modified time is the updated date.',
-        '- Add optional #tags anywhere in the text for instant filtering.',
-        '- No frontmatter or formatting syntax required — open and edit in any plain text editor on macOS, Android, or the web.',
-        '',
-        '#guide #setup',
-        '',
+        'Key Features:',
+        '- Star important items as Favourites to pin them to the top of your vault.',
+        '- Add tags to notes, PDFs, and images for instant filtering and offline search.',
+        '- Sync cleanly across macOS and Android via one cdp-brain.json file plus attachments/ on Google Drive.',
+        '- Export everything anytime as plain .txt files, original PDFs/images, and _index.md in a standard .zip.',
       ].join('\n'),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      dirty: false,
+      source: 'starter',
     },
     {
-      relPath: 'Home/Boiler Manual Notes.txt',
-      raw: [
+      id: 'starter-boiler-manual',
+      kind: 'note',
+      title: 'Boiler Manual Notes',
+      folder: 'Home',
+      tags: ['home', 'boiler', 'maintenance'],
+      favourite: true,
+      body: [
         'Keep the system pressure gauge in the green zone (1.2 to 1.5 bar) when cold.',
         '',
         'Reset Checklist:',
@@ -493,14 +496,20 @@ function buildStarterNotes() {
         'Service Schedule:',
         '- Annual boiler inspection: every 12 months (book in September before winter)',
         '- Bleed upstairs radiators: autumn (check pressure afterwards)',
-        '',
-        '#home #boiler #maintenance',
-        '',
       ].join('\n'),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      dirty: false,
+      source: 'starter',
     },
     {
-      relPath: 'Travel/Eurostar Packing Checklist.txt',
-      raw: [
+      id: 'starter-eurostar-packing',
+      kind: 'note',
+      title: 'Eurostar Packing Checklist',
+      folder: 'Travel',
+      tags: ['travel', 'packing', 'eurostar'],
+      favourite: false,
+      body: [
         'Arrive at London St Pancras International at least 60 minutes before departure.',
         '',
         'Essentials:',
@@ -510,14 +519,20 @@ function buildStarterNotes() {
         '- Compact umbrella and layered jacket',
         '',
         'Tip: Download offline station maps before boarding so directions work immediately on arrival.',
-        '',
-        '#travel #packing #eurostar',
-        '',
       ].join('\n'),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      dirty: false,
+      source: 'starter',
     },
     {
-      relPath: 'Taxes/HMRC Key Dates.txt',
-      raw: [
+      id: 'starter-hmrc-dates',
+      kind: 'note',
+      title: 'HMRC Key Dates',
+      folder: 'Taxes',
+      tags: ['taxes', 'hmrc', 'dates'],
+      favourite: false,
+      body: [
         'Key UK Self Assessment calendar milestones for personal record-keeping.',
         '',
         'Milestones:',
@@ -527,36 +542,32 @@ function buildStarterNotes() {
         '- 31 January: Online filing and balance due — file early to avoid the January rush.',
         '',
         'Store login credentials and government reference identifiers in a dedicated credential manager rather than plain notes.',
-        '',
-        '#taxes #hmrc #dates',
-        '',
       ].join('\n'),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      dirty: false,
+      source: 'starter',
     },
   ];
 }
 
 /**
- * Seed 4 clean headerless starter `.txt` notes ONLY when the vault database has
- * 0 documents.
+ * Seed 4 clean starter items ONLY when the vault database has 0 items.
+ * `Boiler Manual Notes` is pre-starred (`favourite: true`) so Favourites works
+ * out of the box. Zero privacy false positives.
  *
- * @returns {Promise<boolean>} `true` if seeded, `false` if the vault already had documents.
+ * @returns {Promise<boolean>} `true` if seeded, `false` if the vault already had items.
  */
 export async function seedStarterVaultIfEmpty() {
-  const existing = await getAllDocuments();
+  const existing = await getAllItems();
   if (existing.length > 0) {
     return false;
   }
 
-  const now = Date.now();
-
-  for (const item of buildStarterNotes()) {
-    const note = parsePlainNote(item.relPath, item.raw, now, {
-      dirty: false,
-      source: 'starter',
-    });
-    await putDocument(note);
+  const nowIso = new Date().toISOString();
+  for (const raw of buildStarterItems(nowIso)) {
+    await putItem(raw);
   }
-
   return true;
 }
 
@@ -566,16 +577,8 @@ function sanitizeCustomFolders(rawFolders) {
   const result = [];
   for (const item of rawFolders) {
     if (typeof item !== 'string') continue;
-    const cleaned = item
-      .replace(/\\/g, '/')
-      .replace(/^\/+|\/+$/g, '')
-      .trim();
-    if (!cleaned || /[\x00-\x1f\x7f]/.test(cleaned)) continue;
-    const segments = cleaned.split('/').map((s) => s.trim());
-    if (segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))) {
-      continue;
-    }
-    const normalized = segments.join('/');
+    const normalized = normalizeFolder(item);
+    if (!normalized || normalized === '/') continue;
     const key = normalized.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
@@ -599,12 +602,10 @@ function sanitizeSettings(raw) {
     vaultFolderName,
     vaultFolderId:
       typeof source.vaultFolderId === 'string' ? source.vaultFolderId.trim() : '',
+    vaultJsonFileId:
+      typeof source.vaultJsonFileId === 'string' ? source.vaultJsonFileId.trim() : '',
     theme,
     lastSyncAt: typeof source.lastSyncAt === 'string' ? source.lastSyncAt : '',
-    syncIndexMd:
-      typeof source.syncIndexMd === 'boolean'
-        ? source.syncIndexMd
-        : DEFAULT_SETTINGS.syncIndexMd,
     customFolders: sanitizeCustomFolders(source.customFolders),
   };
 }
@@ -614,7 +615,7 @@ function sanitizeSettings(raw) {
  * If `cdp_brain_settings_v1` is absent but legacy `refvault_pwa_settings_v1`
  * exists, seamlessly migrate those non-secret preferences (e.g. `googleClientId`).
  *
- * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, theme: string, lastSyncAt: string, syncIndexMd: boolean, customFolders: string[] }}
+ * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, vaultJsonFileId: string, theme: string, lastSyncAt: string, customFolders: string[] }}
  */
 export function loadSettings() {
   let rawJson = null;
@@ -659,8 +660,8 @@ export function loadSettings() {
  * Merge and persist non-secret preferences to `localStorage`.
  * Any secret/token keys passed in `partial` are explicitly discarded.
  *
- * @param {object} partial
- * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, theme: string, lastSyncAt: string, syncIndexMd: boolean, customFolders: string[] }}
+ * @param {object} [partial={}]
+ * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, vaultJsonFileId: string, theme: string, lastSyncAt: string, customFolders: string[] }}
  */
 export function saveSettings(partial = {}) {
   const current = loadSettings();
@@ -712,33 +713,50 @@ async function getAllBlobEntries() {
   const db = await openVaultDB();
   if (!db) {
     const entries = [];
-    for (const [relPath, blob] of memoryBlobs.entries()) {
-      entries.push({ relPath, blob });
+    for (const [id, blob] of memoryBlobs.entries()) {
+      entries.push({ id, blob });
     }
     return entries;
   }
   const tx = db.transaction(STORE_BLOBS, 'readonly');
   const rows = await requestToPromise(tx.objectStore(STORE_BLOBS).getAll());
   return Array.isArray(rows)
-    ? rows.filter((r) => r && r.relPath && r.blob).map((r) => ({ relPath: r.relPath, blob: r.blob }))
+    ? rows.filter((r) => r && r.id && r.blob).map((r) => ({ id: r.id, blob: r.blob }))
     : [];
 }
 
+function collectExportFolders(items, customFolders) {
+  const seen = new Map();
+  for (const folder of [...DEFAULT_FOLDERS, ...(customFolders || []), ...items.map((i) => i.folder)]) {
+    const norm = normalizeFolder(folder);
+    if (!norm || norm === '/') continue;
+    const key = norm.toLowerCase();
+    if (!seen.has(key)) {
+      seen.set(key, norm);
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) =>
+    a.toLowerCase().localeCompare(b.toLowerCase())
+  );
+}
+
 /**
- * Export the entire offline vault (documents, binary blobs, and non-secret
- * settings) as a portable JSON string.
+ * Export the entire offline vault (items, folders, tombstones, base64 binary
+ * blobs, and non-secret settings) as a portable JSON string.
  *
  * @returns {Promise<string>}
  */
 export async function exportVaultBackup() {
-  const documents = await getAllDocuments();
+  const items = await getAllItems();
+  const tombstones = await getAllTombstones();
+  const settings = loadSettings();
   const blobEntries = await getAllBlobEntries();
   const blobs = [];
 
-  for (const { relPath, blob } of blobEntries) {
+  for (const { id, blob } of blobEntries) {
     const ab = await blob.arrayBuffer();
     blobs.push({
-      relPath,
+      id,
       mimeType: blob.type || 'application/octet-stream',
       base64: uint8ToBase64(new Uint8Array(ab)),
     });
@@ -746,10 +764,12 @@ export async function exportVaultBackup() {
 
   return JSON.stringify(
     {
-      version: 1,
+      schemaVersion: VAULT_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
-      settings: loadSettings(),
-      documents,
+      settings,
+      folders: collectExportFolders(items, settings.customFolders),
+      items,
+      tombstones,
       blobs,
     },
     null,
@@ -757,12 +777,64 @@ export async function exportVaultBackup() {
   );
 }
 
+function convertLegacyDocToItem(doc) {
+  const relPath = String(doc?.relPath ?? '').trim();
+  const fileName = relPath.split('/').pop() || '';
+  const dotIdx = fileName.lastIndexOf('.');
+  const ext = String(doc?.format || (dotIdx > 0 ? fileName.slice(dotIdx) : '.txt')).toLowerCase();
+
+  let kind = 'note';
+  if (ext === '.pdf') {
+    kind = 'pdf';
+  } else if (LEGACY_IMAGE_EXTS.has(ext)) {
+    kind = 'image';
+  }
+
+  const folderFromPath = (() => {
+    const idx = relPath.lastIndexOf('/');
+    return idx === -1 ? '/' : relPath.slice(0, idx);
+  })();
+  const folder = normalizeFolder(doc?.folder || folderFromPath);
+  const titleFromPath = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+  const title = stripControlChars(String(doc?.title ?? '')).trim() || titleFromPath || 'Untitled';
+
+  const mtimeMs = Number.isFinite(Number(doc?.mtimeMs)) ? Number(doc.mtimeMs) : Date.now();
+  const iso = new Date(mtimeMs).toISOString();
+
+  const attachment =
+    kind === 'note'
+      ? null
+      : {
+          fileName: fileName || `${title}${ext}`,
+          mimeType: EXT_TO_MIME[ext] || 'application/octet-stream',
+          size: Number.isFinite(Number(doc?.size)) ? Number(doc.size) : 0,
+          driveFileId: typeof doc?.driveFileId === 'string' ? doc.driveFileId.trim() : '',
+          extractedText: String(doc?.pdfText ?? ''),
+        };
+
+  return createItem({
+    kind,
+    title,
+    folder,
+    tags: doc?.tags,
+    favourite: Boolean(doc?.favourite),
+    body: kind === 'note' ? String(doc?.body ?? '') : '',
+    summary: String(doc?.summary ?? ''),
+    attachment,
+    createdAt: iso,
+    updatedAt: iso,
+    dirty: Boolean(doc?.dirty ?? true),
+    source: doc?.source === 'drive' || doc?.source === 'starter' ? doc.source : 'local',
+  });
+}
+
 /**
- * Restore documents, blobs, and non-secret settings from an exported JSON
- * backup string.
+ * Restore items, blobs, tombstones, and non-secret settings from an exported
+ * JSON backup string. Supports BOTH v1 JSON vault backups (`items`) and legacy
+ * plain-file backups (`documents`).
  *
  * @param {string} jsonString
- * @returns {Promise<{ importedDocuments: number, importedBlobs: number }>}
+ * @returns {Promise<{ importedItems: number, importedBlobs: number, importedTombstones: number }>}
  */
 export async function importVaultBackup(jsonString) {
   if (typeof jsonString !== 'string' || !jsonString.trim()) {
@@ -776,46 +848,120 @@ export async function importVaultBackup(jsonString) {
     throw new Error('Backup file is not valid JSON.');
   }
 
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.documents)) {
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    (!Array.isArray(parsed.items) && !Array.isArray(parsed.documents))
+  ) {
     throw new Error('Invalid cdp-brain backup format.');
   }
 
-  let importedDocuments = 0;
-  for (const doc of parsed.documents) {
-    await putDocument(doc);
-    importedDocuments += 1;
-  }
-
+  let importedItems = 0;
   let importedBlobs = 0;
-  if (Array.isArray(parsed.blobs)) {
-    for (const item of parsed.blobs) {
-      if (!item || typeof item.relPath !== 'string' || typeof item.base64 !== 'string') {
-        continue;
+  let importedTombstones = 0;
+
+  if (Array.isArray(parsed.items)) {
+    for (const rawItem of parsed.items) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      await putItem(rawItem);
+      importedItems += 1;
+    }
+
+    if (Array.isArray(parsed.blobs)) {
+      for (const entry of parsed.blobs) {
+        if (!entry || typeof entry.id !== 'string' || typeof entry.base64 !== 'string') {
+          continue;
+        }
+        const bytes = base64ToUint8(entry.base64);
+        const blob = new Blob([bytes], {
+          type:
+            typeof entry.mimeType === 'string' && entry.mimeType
+              ? entry.mimeType
+              : 'application/octet-stream',
+        });
+        await putBlob(entry.id, blob);
+        importedBlobs += 1;
       }
-      const bytes = base64ToUint8(item.base64);
-      const blob = new Blob([bytes], {
-        type: typeof item.mimeType === 'string' && item.mimeType
-          ? item.mimeType
-          : 'application/octet-stream',
-      });
-      await putBlob(item.relPath, blob);
-      importedBlobs += 1;
+    }
+
+    if (Array.isArray(parsed.tombstones)) {
+      for (const tomb of parsed.tombstones) {
+        if (!tomb || typeof tomb.id !== 'string' || !tomb.id.trim()) continue;
+        await putTombstone({
+          id: tomb.id,
+          deletedAt: tomb.deletedAt,
+          driveFileId: tomb.driveFileId || '',
+        });
+        importedTombstones += 1;
+      }
+    } else if (parsed.tombstones && typeof parsed.tombstones === 'object') {
+      for (const [id, deletedAt] of Object.entries(parsed.tombstones)) {
+        if (!id || typeof deletedAt !== 'string') continue;
+        await putTombstone({ id, deletedAt, driveFileId: '' });
+        importedTombstones += 1;
+      }
+    }
+  } else {
+    // Legacy v1 `documents` backup migration: map each relPath to its newly generated item id.
+    const relPathToId = new Map();
+    for (const doc of parsed.documents) {
+      if (!doc || typeof doc !== 'object') continue;
+      const converted = convertLegacyDocToItem(doc);
+      const saved = await putItem(converted);
+      if (typeof doc.relPath === 'string' && doc.relPath.trim()) {
+        relPathToId.set(doc.relPath.trim(), saved.id);
+      }
+      importedItems += 1;
+    }
+
+    if (Array.isArray(parsed.blobs)) {
+      for (const entry of parsed.blobs) {
+        if (!entry || typeof entry.base64 !== 'string') continue;
+        const targetId =
+          (typeof entry.id === 'string' && entry.id.trim()) ||
+          (typeof entry.relPath === 'string' && relPathToId.get(entry.relPath.trim())) ||
+          '';
+        if (!targetId) continue;
+        const bytes = base64ToUint8(entry.base64);
+        const blob = new Blob([bytes], {
+          type:
+            typeof entry.mimeType === 'string' && entry.mimeType
+              ? entry.mimeType
+              : 'application/octet-stream',
+        });
+        await putBlob(targetId, blob);
+        importedBlobs += 1;
+      }
     }
   }
 
+  const folderExtras = Array.isArray(parsed.folders) ? parsed.folders : [];
   if (parsed.settings && typeof parsed.settings === 'object') {
-    saveSettings(parsed.settings);
+    const mergedFolders = [
+      ...(Array.isArray(parsed.settings.customFolders) ? parsed.settings.customFolders : []),
+      ...folderExtras,
+    ];
+    saveSettings({
+      ...parsed.settings,
+      customFolders: mergedFolders,
+    });
+  } else if (folderExtras.length > 0) {
+    const current = loadSettings();
+    saveSettings({
+      customFolders: [...current.customFolders, ...folderExtras],
+    });
   }
 
-  return { importedDocuments, importedBlobs };
+  return { importedItems, importedBlobs, importedTombstones };
 }
 
 /**
  * Reset in-memory storage (used in unit tests).
  */
 export function _resetInMemoryStorageForTests() {
-  memoryDocs.clear();
+  memoryItems.clear();
   memoryBlobs.clear();
-  memoryDeletions.clear();
+  memoryTombstones.clear();
   memorySettingsJson = null;
+  cachedDbPromise = null;
 }
