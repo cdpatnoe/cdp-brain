@@ -61,6 +61,7 @@ const state = {
   folders: [...ROOT_DEFAULT_FOLDERS],
   tags: [],
   favouritesOnly: false,
+  mobileView: "list",
   selectedId: null,
   currentItem: null,
   isEditing: false,
@@ -75,9 +76,9 @@ const state = {
 };
 
 const els = {
+  workspace: document.getElementById("main-content"),
   connectionPill: document.getElementById("connection-pill"),
   connectionPillText: document.getElementById("connection-pill-text"),
-  vaultSubtitle: document.getElementById("vault-subtitle"),
   syncBtn: document.getElementById("sync-btn"),
   settingsBtn: document.getElementById("settings-btn"),
   newNoteBtn: document.getElementById("new-note-btn"),
@@ -85,6 +86,9 @@ const els = {
   searchForm: document.getElementById("search-form"),
   searchInput: document.getElementById("search-input"),
   clearFiltersBtn: document.getElementById("clear-filters-btn"),
+  filtersToggleBtn: document.getElementById("filters-toggle-btn"),
+  filtersToggleLabel: document.getElementById("filters-toggle-label"),
+  filtersDrawer: document.getElementById("filters-drawer"),
   folderFilter: document.getElementById("folder-filter"),
   tagFilter: document.getElementById("tag-filter"),
   favFilterBtn: document.getElementById("fav-filter-btn"),
@@ -93,6 +97,7 @@ const els = {
   favStripList: document.getElementById("fav-strip-list"),
   resultsHeading: document.getElementById("results-heading"),
   docCount: document.getElementById("doc-count"),
+  unsyncedSummary: document.getElementById("unsynced-summary"),
   docList: document.getElementById("doc-list"),
   docListEmpty: document.getElementById("doc-list-empty"),
   backToListBtn: document.getElementById("back-to-list-btn"),
@@ -104,6 +109,7 @@ const els = {
   editBtn: document.getElementById("edit-btn"),
   renameMoveBtn: document.getElementById("rename-move-btn"),
   downloadNoteBtn: document.getElementById("download-note-btn"),
+  downloadNoteLabel: document.getElementById("download-note-label"),
   deleteDocBtn: document.getElementById("delete-doc-btn"),
   readerEmpty: document.getElementById("reader-empty"),
   readerContent: document.getElementById("reader-content"),
@@ -140,6 +146,7 @@ const els = {
   // Editor
   docEditView: document.getElementById("doc-edit-view"),
   editForm: document.getElementById("edit-form"),
+  editTagsDetails: document.getElementById("edit-tags-details"),
   editTagsInput: document.getElementById("edit-tags-input"),
   editTextarea: document.getElementById("edit-textarea"),
   editPrivacyAlert: document.getElementById("edit-privacy-alert"),
@@ -160,6 +167,8 @@ const els = {
   cancelNewNoteBtn: document.getElementById("cancel-new-note-btn"),
   newNoteForm: document.getElementById("new-note-form"),
   newNoteTitleInput: document.getElementById("new-note-title-input"),
+  newNoteOrgDetails: document.getElementById("new-note-org-details"),
+  newNoteOrgSummary: document.getElementById("new-note-org-summary"),
   newNoteFolderSelect: document.getElementById("new-note-folder-select"),
   newNoteNewFolderInput: document.getElementById("new-note-new-folder-input"),
   newNoteTagsInput: document.getElementById("new-note-tags-input"),
@@ -270,6 +279,35 @@ function formatShortDate(isoString) {
   const raw = String(isoString || "").trim();
   if (!raw) return "";
   return raw.length >= 10 ? raw.slice(0, 10) : raw;
+}
+
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+function formatFriendlyDate(isoString) {
+  const raw = String(isoString || "").trim();
+  if (!raw) return "";
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return formatShortDate(raw);
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const monthName = SHORT_MONTHS[monthIdx];
+  if (!monthName || !day) return formatShortDate(raw);
+  const currentYear = new Date().getFullYear();
+  return year === currentYear ? `${day} ${monthName}` : `${day} ${monthName} ${year}`;
 }
 
 function getFileExtension(name) {
@@ -535,6 +573,27 @@ function toggleTheme() {
   announce(next === "dark" ? "Switched to dark theme" : "Switched to light theme");
 }
 
+// ---- Mobile View State (< 900px List <-> Detail) ----
+
+function syncMobileNavState() {
+  if (!els.mobAllBtn) return;
+  if (!state.favouritesOnly && state.mobileView === "list") {
+    els.mobAllBtn.setAttribute("aria-current", "page");
+  } else {
+    els.mobAllBtn.removeAttribute("aria-current");
+  }
+}
+
+function setMobileView(view) {
+  const next = view === "detail" ? "detail" : "list";
+  state.mobileView = next;
+  document.body.dataset.mobileView = next;
+  if (els.workspace) {
+    els.workspace.dataset.mobileView = next;
+  }
+  syncMobileNavState();
+}
+
 // ---- Connection & Drive Status ----
 
 function updateConnectionStatus() {
@@ -549,15 +608,22 @@ function updateConnectionStatus() {
 
   if (!online) {
     els.connectionPill.classList.add("status-pill-offline");
-    els.connectionPillText.textContent = connected
-      ? "Offline • Drive Paused"
-      : "Offline • Local Vault";
+    els.connectionPillText.textContent = "Offline";
+    els.connectionPill.title = connected
+      ? "Offline — Google Drive sync paused"
+      : "Offline — Local vault active";
+  } else if (connected && state.isSyncing) {
+    els.connectionPill.classList.add("status-pill-connected");
+    els.connectionPillText.textContent = "Syncing…";
+    els.connectionPill.title = "Syncing with Google Drive";
   } else if (connected) {
     els.connectionPill.classList.add("status-pill-connected");
-    els.connectionPillText.textContent = "Online • Drive Connected";
+    els.connectionPillText.textContent = "Synced";
+    els.connectionPill.title = "Online — Google Drive connected";
   } else {
     els.connectionPill.classList.add("status-pill-local");
-    els.connectionPillText.textContent = "Online • Local Vault";
+    els.connectionPillText.textContent = "Local";
+    els.connectionPill.title = "Online — Local offline vault";
   }
 
   els.syncBtn.hidden = !connected;
@@ -607,6 +673,37 @@ function updateOriginGuide() {
 
 // ---- Filters, Folders, Tags & Favourites ----
 
+function setFiltersDrawerOpen(open) {
+  if (!els.filtersDrawer || !els.filtersToggleBtn) return;
+  const isOpen = Boolean(open);
+  els.filtersDrawer.hidden = !isOpen;
+  els.filtersToggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+}
+
+function syncFilterControls() {
+  const q = els.searchInput ? els.searchInput.value.trim() : "";
+  const folder = els.folderFilter ? els.folderFilter.value : "";
+  const tag = els.tagFilter ? els.tagFilter.value : "";
+  const hasAnyActive = Boolean(q || folder || tag || state.favouritesOnly);
+
+  if (els.clearFiltersBtn) {
+    els.clearFiltersBtn.hidden = !hasAnyActive;
+  }
+
+  let drawerFilterCount = 0;
+  if (folder) drawerFilterCount += 1;
+  if (tag) drawerFilterCount += 1;
+  if (!isMobileViewport() && state.favouritesOnly) drawerFilterCount += 1;
+
+  if (els.filtersToggleLabel) {
+    els.filtersToggleLabel.textContent =
+      drawerFilterCount > 0 ? `Filters (${drawerFilterCount})` : "Filters";
+  }
+  if (els.filtersToggleBtn) {
+    els.filtersToggleBtn.dataset.active = drawerFilterCount > 0 ? "true" : "false";
+  }
+}
+
 function syncFavFilterButton() {
   const pressed = state.favouritesOnly ? "true" : "false";
   if (els.favFilterBtn) {
@@ -615,6 +712,8 @@ function syncFavFilterButton() {
   if (els.mobFavBtn) {
     els.mobFavBtn.setAttribute("aria-pressed", pressed);
   }
+  syncMobileNavState();
+  syncFilterControls();
 }
 
 function syncFavButton(item) {
@@ -651,7 +750,7 @@ function renderFavStrip() {
     titleSpan.textContent = item.title || item.attachment?.fileName || "Untitled";
     chip.appendChild(titleSpan);
     chip.addEventListener("click", () => {
-      openItem(item.id, { announceOpen: true, scrollToReaderOnMobile: true });
+      openItem(item.id, { announceOpen: true, openDetailOnMobile: true });
     });
     els.favStripList.appendChild(chip);
   }
@@ -685,14 +784,20 @@ function rebuildMetadataLists() {
   state.folders = ["/", ...nonRootFolders];
   state.tags = Array.from(tagSet).sort((a, b) => a.localeCompare(b));
 
-  const total = state.items.length;
   const dirtyCount = state.items.filter((i) => i.dirty).length;
-  const unsyncedSuffix = dirtyCount > 0 ? ` • ${dirtyCount} unsynced` : "";
-  els.vaultSubtitle.textContent =
-    `${total} offline ${total === 1 ? "item" : "items"}${unsyncedSuffix}`;
+  if (els.unsyncedSummary) {
+    if (dirtyCount > 0 && isDriveConnected()) {
+      els.unsyncedSummary.textContent = `${dirtyCount} unsynced`;
+      els.unsyncedSummary.hidden = false;
+    } else {
+      els.unsyncedSummary.textContent = "";
+      els.unsyncedSummary.hidden = true;
+    }
+  }
 
   populateFilterSelects();
   renderFavStrip();
+  syncFilterControls();
 }
 
 function populateFolderSelect(selectEl) {
@@ -780,71 +885,20 @@ function renderDocumentList() {
     titleRow.appendChild(titleSpan);
 
     if (item.favourite) {
-      titleRow.appendChild(createFavouriteBadge());
-    }
-
-    if (isSelected) {
-      const flag = document.createElement("span");
-      flag.className = "doc-item-selected-flag";
-      flag.textContent = "Selected";
-      titleRow.appendChild(flag);
-    }
-
-    if (item.dirty) {
-      const unsyncedBadge = document.createElement("span");
-      unsyncedBadge.className = "meta-badge meta-badge-unsynced";
-      unsyncedBadge.textContent = "Unsynced";
-      titleRow.appendChild(unsyncedBadge);
+      const indicators = document.createElement("span");
+      indicators.className = "doc-item-indicators";
+      const favStar = document.createElement("span");
+      favStar.className = "doc-item-fav-star";
+      favStar.appendChild(createStarSvg(14, true));
+      const srFav = document.createElement("span");
+      srFav.className = "sr-only";
+      srFav.textContent = "Favourite";
+      favStar.appendChild(srFav);
+      indicators.appendChild(favStar);
+      titleRow.appendChild(indicators);
     }
 
     btn.appendChild(titleRow);
-
-    const metaRow = document.createElement("span");
-    metaRow.className = "doc-item-meta";
-
-    const folderBadge = document.createElement("span");
-    folderBadge.className = "meta-badge";
-    folderBadge.textContent = !item.folder || item.folder === "/" ? "Root" : item.folder;
-    metaRow.appendChild(folderBadge);
-
-    const kindBadge = document.createElement("span");
-    kindBadge.className = "meta-badge";
-    kindBadge.textContent = getItemKindLabel(item);
-    metaRow.appendChild(kindBadge);
-
-    if (Array.isArray(item.checklist) && item.checklist.length > 0) {
-      const doneCount = item.checklist.filter((c) => c.done).length;
-      const checkBadge = document.createElement("span");
-      checkBadge.className = "meta-badge";
-      checkBadge.textContent = `${doneCount}/${item.checklist.length} done`;
-      metaRow.appendChild(checkBadge);
-    }
-
-    if (Array.isArray(item.attachments) && item.attachments.length > 0) {
-      const attBadge = document.createElement("span");
-      attBadge.className = "meta-badge";
-      const n = item.attachments.length;
-      attBadge.textContent = `${n} ${n === 1 ? "file" : "files"}`;
-      metaRow.appendChild(attBadge);
-    }
-
-    const updatedShort = formatShortDate(item.updatedAt);
-    if (updatedShort) {
-      const dateSpan = document.createElement("span");
-      dateSpan.textContent = updatedShort;
-      metaRow.appendChild(dateSpan);
-    }
-
-    if (Array.isArray(item.tags) && item.tags.length > 0) {
-      for (const tag of item.tags.slice(0, 3)) {
-        const tagSpan = document.createElement("span");
-        tagSpan.className = "meta-badge";
-        tagSpan.textContent = `#${tag}`;
-        metaRow.appendChild(tagSpan);
-      }
-    }
-
-    btn.appendChild(metaRow);
 
     if (snippet) {
       const snippetSpan = document.createElement("span");
@@ -853,8 +907,44 @@ function renderDocumentList() {
       btn.appendChild(snippetSpan);
     }
 
+    const metaParts = [];
+    if (item.folder && item.folder !== "/") {
+      metaParts.push(item.folder);
+    } else {
+      metaParts.push("Notes");
+    }
+    if (!isNoteItem(item)) {
+      metaParts.push(getItemKindLabel(item));
+    }
+    if (Array.isArray(item.checklist) && item.checklist.length > 0) {
+      const doneCount = item.checklist.filter((c) => c.done).length;
+      metaParts.push(`${doneCount}/${item.checklist.length} done`);
+    }
+    if (Array.isArray(item.attachments) && item.attachments.length > 0) {
+      const n = item.attachments.length;
+      metaParts.push(`${n} ${n === 1 ? "file" : "files"}`);
+    }
+    const friendlyDate = formatFriendlyDate(item.updatedAt);
+    if (friendlyDate) {
+      metaParts.push(friendlyDate);
+    }
+
+    const metaRow = document.createElement("span");
+    metaRow.className = "doc-item-meta";
+    metaRow.textContent = metaParts.join(" · ");
+
+    if (item.dirty && isDriveConnected()) {
+      const unsyncedSpan = document.createElement("span");
+      unsyncedSpan.className = "doc-item-meta-unsynced";
+      unsyncedSpan.textContent = "· Unsynced";
+      metaRow.appendChild(document.createTextNode(" "));
+      metaRow.appendChild(unsyncedSpan);
+    }
+
+    btn.appendChild(metaRow);
+
     btn.addEventListener("click", () => {
-      openItem(item.id, { announceOpen: true });
+      openItem(item.id, { announceOpen: true, openDetailOnMobile: true });
     });
 
     li.appendChild(btn);
@@ -1286,6 +1376,9 @@ function enterEditMode() {
 
   const item = state.currentItem;
   els.editTagsInput.value = Array.isArray(item.tags) ? item.tags.join(", ") : "";
+  if (els.editTagsDetails) {
+    els.editTagsDetails.open = false;
+  }
   els.editTextarea.value = item.body || "";
   els.docReadView.hidden = true;
   els.docEditView.hidden = false;
@@ -1303,7 +1396,7 @@ function clearReaderView() {
   state.selectedId = null;
   exitEditMode();
 
-  els.readerHeading.textContent = "Select a document";
+  els.readerHeading.textContent = "Select a note";
   document.title = "cdp-brain — Offline Notes & Search";
   els.docMeta.textContent = "";
   els.docMeta.hidden = true;
@@ -1321,39 +1414,36 @@ function clearReaderView() {
 function renderReaderMeta(item) {
   els.docMeta.textContent = "";
 
-  const folderBadge = document.createElement("span");
-  folderBadge.className = "meta-badge";
-  folderBadge.textContent = !item.folder || item.folder === "/" ? "Vault root (/)" : item.folder;
-  els.docMeta.appendChild(folderBadge);
-
-  const kindBadge = document.createElement("span");
-  kindBadge.className = "meta-badge";
-  kindBadge.textContent = getItemKindLabel(item);
-  els.docMeta.appendChild(kindBadge);
-
-  if (item.attachment?.fileName) {
-    const fileBadge = document.createElement("span");
-    fileBadge.className = "meta-badge";
-    fileBadge.textContent = item.attachment.fileName;
-    els.docMeta.appendChild(fileBadge);
+  const metaParts = [];
+  if (item.folder && item.folder !== "/") {
+    metaParts.push(item.folder);
+  } else {
+    metaParts.push("Notes");
   }
+  if (!isNoteItem(item)) {
+    metaParts.push(getItemKindLabel(item));
+  }
+  if (item.attachment?.fileName) {
+    metaParts.push(item.attachment.fileName);
+  }
+  const friendlyDate = formatFriendlyDate(item.updatedAt);
+  if (friendlyDate) {
+    metaParts.push(`Updated ${friendlyDate}`);
+  }
+
+  const summarySpan = document.createElement("span");
+  summarySpan.textContent = metaParts.join(" · ");
+  els.docMeta.appendChild(summarySpan);
 
   if (item.favourite) {
     els.docMeta.appendChild(createFavouriteBadge());
   }
 
-  if (item.dirty) {
+  if (item.dirty && isDriveConnected()) {
     const dirtyBadge = document.createElement("span");
     dirtyBadge.className = "meta-badge meta-badge-unsynced";
     dirtyBadge.textContent = "Unsynced";
     els.docMeta.appendChild(dirtyBadge);
-  }
-
-  const updatedShort = formatShortDate(item.updatedAt);
-  if (updatedShort) {
-    const updatedSpan = document.createElement("span");
-    updatedSpan.textContent = `Updated ${updatedShort}`;
-    els.docMeta.appendChild(updatedSpan);
   }
 
   if (Array.isArray(item.tags) && item.tags.length > 0) {
@@ -1408,8 +1498,8 @@ async function renderItemView(item) {
   els.editBtn.hidden = !editable;
   els.renameMoveBtn.hidden = false;
   els.downloadNoteBtn.hidden = !editable;
-  if (editable) {
-    els.downloadNoteBtn.textContent = "Download .txt";
+  if (editable && els.downloadNoteLabel) {
+    els.downloadNoteLabel.textContent = "Download";
   }
   els.deleteDocBtn.hidden = false;
 
@@ -1500,6 +1590,8 @@ function runSearch({ announceResults = true, autoSelectFirst = false } = {}) {
   const folder = els.folderFilter.value;
   const tag = els.tagFilter.value;
 
+  syncFilterControls();
+
   state.results = searchItems(state.items, q, {
     folder,
     tag,
@@ -1527,11 +1619,11 @@ function runSearch({ announceResults = true, autoSelectFirst = false } = {}) {
 
   if (autoSelectFirst && state.results.length > 0 && !state.selectedId) {
     const firstItem = state.results[0].item || state.results[0];
-    openItem(firstItem.id, { announceOpen: false });
+    openItem(firstItem.id, { announceOpen: false, openDetailOnMobile: false });
   }
 }
 
-async function openItem(id, { announceOpen = true, scrollToReaderOnMobile = false } = {}) {
+async function openItem(id, { announceOpen = true, openDetailOnMobile = true } = {}) {
   try {
     const item = (await getItem(id)) || state.items.find((i) => i.id === id);
     if (!item) {
@@ -1539,9 +1631,12 @@ async function openItem(id, { announceOpen = true, scrollToReaderOnMobile = fals
       return;
     }
     await renderItemView(item);
-    if (scrollToReaderOnMobile && isMobileViewport() && els.readerHeading) {
-      els.readerHeading.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
-      els.readerHeading.focus({ preventScroll: true });
+    if (openDetailOnMobile && isMobileViewport()) {
+      setMobileView("detail");
+      window.scrollTo({ top: 0, behavior: getScrollBehavior() });
+      if (els.readerHeading) {
+        els.readerHeading.focus({ preventScroll: true });
+      }
     }
     if (announceOpen) {
       announce(`Opened ${item.title || item.attachment?.fileName || "Untitled"}`);
@@ -1830,11 +1925,19 @@ async function handleConfirmDeleteDocument(event) {
       driveSuffix = " (removal will sync to Google Drive on next sync)";
     }
 
-    state.lastDialogTrigger = els.readerHeading;
+    const onMobile = isMobileViewport();
+    state.lastDialogTrigger = onMobile ? els.resultsHeading : els.readerHeading;
     closeDeleteDocDialog();
     clearReaderView();
-    await reloadVault({ announceResults: false, autoSelectFirst: true });
-    els.readerHeading.focus();
+    if (onMobile) {
+      setMobileView("list");
+    }
+    await reloadVault({ announceResults: false, autoSelectFirst: !onMobile });
+    if (onMobile && els.resultsHeading) {
+      els.resultsHeading.focus();
+    } else if (els.readerHeading) {
+      els.readerHeading.focus();
+    }
     announce(`Deleted ${label}${driveSuffix}`);
   } catch (err) {
     showInlineError(els.deleteDocError, err.message || "Delete failed.");
@@ -1939,7 +2042,7 @@ async function importLocalFiles(fileList, targetFolder = "/", extraTags = "") {
 
   await reloadVault({ announceResults: false });
   if (firstImportedId) {
-    await openItem(firstImportedId, { announceOpen: false });
+    await openItem(firstImportedId, { announceOpen: false, openDetailOnMobile: true });
   }
   const noun = importedCount === 1 ? "file" : "files";
   announce(`Imported ${importedCount} local ${noun}`);
@@ -1974,6 +2077,15 @@ function openNewNoteDialog({ prefillTitle = "", prefillBody = "", triggerEl = nu
   }
   els.newNoteNewFolderInput.value = "";
   els.newNoteTagsInput.value = "";
+  if (els.newNoteOrgDetails) {
+    els.newNoteOrgDetails.open = false;
+  }
+  if (els.newNoteOrgSummary) {
+    els.newNoteOrgSummary.textContent =
+      activeFolder && activeFolder !== "/"
+        ? `Folder: ${activeFolder} · Tags (optional)`
+        : "Folder & tags (optional)";
+  }
 
   if (prefillTitle) {
     els.newNoteTitleInput.value = prefillTitle;
@@ -2020,6 +2132,9 @@ async function handleCreateNote(event) {
     folder = resolveNewNoteTargetFolder();
   } catch (err) {
     showInlineError(els.newNoteError, err.message);
+    if (els.newNoteOrgDetails) {
+      els.newNoteOrgDetails.open = true;
+    }
     els.newNoteNewFolderInput.focus();
     return;
   }
@@ -2057,7 +2172,7 @@ async function handleCreateNote(event) {
     await putItem(item);
     closeNewNoteDialog();
     await reloadVault({ announceResults: false });
-    await renderItemView(item);
+    await openItem(item.id, { announceOpen: false, openDetailOnMobile: true });
     announce(`Created ${item.title}`);
   } catch (err) {
     showInlineError(els.newNoteError, err.message);
@@ -2205,7 +2320,11 @@ async function handleSyncDrive({ forceFullSync = false } = {}) {
         await renderItemView(refreshed);
       } else {
         clearReaderView();
-        runSearch({ announceResults: false, autoSelectFirst: true });
+        if (isMobileViewport()) {
+          setMobileView("list");
+        } else {
+          runSearch({ announceResults: false, autoSelectFirst: true });
+        }
       }
     }
 
@@ -2649,16 +2768,18 @@ function bindEvents() {
       state.favouritesOnly = false;
       els.folderFilter.value = "";
       els.tagFilter.value = "";
+      setMobileView("list");
       syncFavFilterButton();
       runSearch({ announceResults: true });
+      window.scrollTo({ top: 0, behavior: getScrollBehavior() });
       if (els.resultsHeading) {
-        els.resultsHeading.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
         els.resultsHeading.focus({ preventScroll: true });
       }
     });
   }
   if (els.mobFavBtn) {
     els.mobFavBtn.addEventListener("click", () => {
+      setMobileView("list");
       handleToggleFavFilter();
       const target =
         state.favouritesOnly && els.favStrip && !els.favStrip.hidden
@@ -2684,15 +2805,34 @@ function bindEvents() {
     });
   }
 
-  // Mobile "Back to list" jump button
+  // Mobile "← All notes" detail -> list back button
   if (els.backToListBtn) {
     els.backToListBtn.addEventListener("click", () => {
-      if (els.resultsHeading) {
-        els.resultsHeading.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
+      if (state.isEditing) {
+        exitEditMode();
+      }
+      setMobileView("list");
+      const selectedBtn = state.selectedId
+        ? els.docList.querySelector(`button[data-id="${CSS.escape(state.selectedId)}"]`)
+        : null;
+      if (selectedBtn instanceof HTMLElement) {
+        selectedBtn.focus({ preventScroll: false });
+      } else if (els.resultsHeading) {
+        window.scrollTo({ top: 0, behavior: getScrollBehavior() });
         els.resultsHeading.focus({ preventScroll: true });
       }
     });
   }
+
+  // Viewport resize across desktop/mobile breakpoint
+  const desktopMediaQuery = window.matchMedia("(min-width: 900px)");
+  desktopMediaQuery.addEventListener("change", (event) => {
+    syncFilterControls();
+    if (event.matches && !state.selectedId && state.results.length > 0) {
+      const firstItem = state.results[0].item || state.results[0];
+      openItem(firstItem.id, { announceOpen: false, openDetailOnMobile: false });
+    }
+  });
 
   window.addEventListener("online", () => {
     updateConnectionStatus();
@@ -2703,7 +2843,13 @@ function bindEvents() {
     announce("Offline mode active. All cached items remain searchable.");
   });
 
-  // Search & filters
+  // Search & collapsible filters drawer
+  if (els.filtersToggleBtn && els.filtersDrawer) {
+    els.filtersToggleBtn.addEventListener("click", () => {
+      setFiltersDrawerOpen(els.filtersDrawer.hidden);
+    });
+  }
+
   els.searchForm.addEventListener("submit", (event) => {
     event.preventDefault();
     clearTimeout(state.searchTimer);
@@ -2711,6 +2857,7 @@ function bindEvents() {
   });
 
   els.searchInput.addEventListener("input", () => {
+    syncFilterControls();
     clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(() => {
       runSearch({ announceResults: true });
@@ -2725,7 +2872,9 @@ function bindEvents() {
     runSearch({ announceResults: true });
   });
 
-  els.favFilterBtn.addEventListener("click", handleToggleFavFilter);
+  if (els.favFilterBtn) {
+    els.favFilterBtn.addEventListener("click", handleToggleFavFilter);
+  }
 
   els.clearFiltersBtn.addEventListener("click", () => {
     els.searchInput.value = "";
@@ -2795,6 +2944,9 @@ function bindEvents() {
       folder = resolveNewNoteTargetFolder();
     } catch (err) {
       showInlineError(els.newNoteError, err.message);
+      if (els.newNoteOrgDetails) {
+        els.newNoteOrgDetails.open = true;
+      }
       els.newNoteNewFolderInput.focus();
       els.dialogFileInput.value = "";
       return;
@@ -2903,6 +3055,8 @@ function bindEvents() {
 
 async function init() {
   initTheme();
+  setMobileView("list");
+  setFiltersDrawerOpen(false);
   syncFavFilterButton();
   updateOriginGuide();
   updateConnectionStatus();
@@ -2911,7 +3065,7 @@ async function init() {
 
   try {
     await seedStarterVaultIfEmpty();
-    await reloadVault({ announceResults: true, autoSelectFirst: true });
+    await reloadVault({ announceResults: true, autoSelectFirst: !isMobileViewport() });
     await handleIncomingShare();
   } catch (err) {
     announce(`Could not load offline vault: ${err.message}`);

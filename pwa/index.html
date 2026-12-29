@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#4338ca" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#090d16" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f7fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c1018" media="(prefers-color-scheme: dark)">
   <meta name="description" content="Offline-first personal brain for notes, checklists, PDFs, images, and Google Drive sync.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -15,87 +15,148 @@
   <link rel="apple-touch-icon" href="./icon-192.png">
   <link rel="stylesheet" href="./styles.css">
 </head>
-<body>
+<body data-mobile-view="list">
   <header class="app-header">
     <a class="skip-link" href="#main-content">Skip to main content</a>
     <div class="header-inner">
       <div class="brand-group">
-        <div class="brand-title-row">
-          <h1 id="vault-heading" class="vault-title">cdp-brain</h1>
-          <span id="connection-pill" class="status-pill status-pill-local">
-            <svg class="status-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-              <circle cx="8" cy="8" r="5" fill="currentColor"></circle>
-            </svg>
-            <span id="connection-pill-text">Online • Local Vault</span>
-          </span>
-        </div>
-        <p id="vault-subtitle" class="vault-subtitle">Offline-first personal brain</p>
+        <h1 id="vault-heading" class="vault-title">cdp-brain</h1>
+        <span id="connection-pill" class="status-indicator status-pill-local">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="connection-pill-text">Local</span>
+        </span>
       </div>
       <div class="header-actions">
-        <button type="button" id="sync-btn" class="btn btn-secondary desktop-only-action" hidden>Sync</button>
-        <button type="button" id="new-note-btn" class="btn btn-primary desktop-only-action">New Note</button>
-        <button type="button" id="settings-btn" class="btn btn-secondary">Settings</button>
-        <button type="button" id="theme-toggle-btn" class="btn btn-secondary" aria-pressed="false">Dark theme</button>
+        <button type="button" id="sync-btn" class="btn btn-soft desktop-only-action" hidden>
+          <svg class="action-icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M21 12a9 9 0 0 1-15.5 6.36L3 16M3 12a9 9 0 0 1 15.5-6.36L21 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+            <path d="M21 3v5h-5M3 21v-5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+          </svg>
+          <span>Sync</span>
+        </button>
+        <button type="button" id="new-note-btn" class="btn btn-primary btn-pill desktop-only-action">
+          <svg class="action-icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>
+          </svg>
+          <span>New</span>
+        </button>
+        <button
+          type="button"
+          id="theme-toggle-btn"
+          class="icon-btn"
+          aria-label="Dark theme"
+          title="Toggle dark theme"
+          aria-pressed="false"
+        >
+          <svg class="theme-icon theme-icon-moon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+          </svg>
+          <svg class="theme-icon theme-icon-sun" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.9"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"></path>
+          </svg>
+        </button>
+        <button
+          type="button"
+          id="settings-btn"
+          class="icon-btn"
+          aria-label="Settings and sync"
+          title="Settings &amp; Sync"
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.9"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+          </svg>
+        </button>
       </div>
     </div>
   </header>
 
-  <nav aria-label="Vault filters" class="filter-nav">
-    <div class="filter-inner">
-      <form id="search-form" role="search" class="search-form">
-        <div class="field field-search">
-          <label for="search-input" class="search-label">Search vault</label>
-          <div class="search-input-row">
+  <nav aria-label="Search and filters" class="search-nav">
+    <div class="search-nav-inner">
+      <div class="search-bar-row">
+        <form id="search-form" role="search" class="search-form">
+          <label for="search-input" class="sr-only">Search your brain</label>
+          <div class="search-pill">
+            <svg class="search-pill-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"></circle>
+              <path d="M20 20l-3.5-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+            </svg>
             <input
               id="search-input"
               name="q"
               type="search"
               autocomplete="off"
-              placeholder="Search your brain — notes, checklists, tags, or PDFs…"
+              placeholder="Search notes, lists, PDFs…"
             >
-            <button type="submit" id="search-submit-btn" class="btn btn-primary">Search</button>
-            <button type="button" id="clear-filters-btn" class="btn btn-secondary">Clear</button>
+            <button
+              type="button"
+              id="clear-filters-btn"
+              class="icon-btn search-clear-btn"
+              aria-label="Clear search and filters"
+              title="Clear search and filters"
+              hidden
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M18 6L6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>
+              </svg>
+            </button>
           </div>
-        </div>
-      </form>
+        </form>
 
-      <div class="filter-selects">
-        <div class="field">
-          <label for="folder-filter">Folder</label>
-          <select id="folder-filter" name="folder">
-            <option value="">All folders</option>
-            <option value="/">Vault root (/)</option>
-            <option value="Home">Home</option>
-            <option value="Personal IDs">Personal IDs</option>
-            <option value="Taxes">Taxes</option>
-            <option value="Travel">Travel</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="tag-filter">Tag</label>
-          <select id="tag-filter" name="tag">
-            <option value="">All tags</option>
-          </select>
-        </div>
-        <div class="field field-fav-filter">
-          <button
-            type="button"
-            id="fav-filter-btn"
-            class="btn btn-secondary btn-fav-toggle"
-            aria-pressed="false"
-          >
-            <svg class="star-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-              <path d="M12 2.5l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.39 6.16 20.46l1.11-6.5-4.72-4.6 6.53-.95L12 2.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"></path>
-            </svg>
-            <span id="fav-filter-label">Favourites only</span>
-          </button>
+        <button
+          type="button"
+          id="filters-toggle-btn"
+          class="btn btn-soft filters-toggle-btn"
+          aria-expanded="false"
+          aria-controls="filters-drawer"
+        >
+          <svg class="action-icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M4 6h16M7 12h10M10 18h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+          </svg>
+          <span id="filters-toggle-label">Filters</span>
+        </button>
+      </div>
+
+      <div id="filters-drawer" class="filters-drawer" hidden>
+        <div class="filter-selects">
+          <div class="field">
+            <label for="folder-filter">Folder</label>
+            <select id="folder-filter" name="folder">
+              <option value="">All folders</option>
+              <option value="/">Vault root (/)</option>
+              <option value="Home">Home</option>
+              <option value="Personal IDs">Personal IDs</option>
+              <option value="Taxes">Taxes</option>
+              <option value="Travel">Travel</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="tag-filter">Tag</label>
+            <select id="tag-filter" name="tag">
+              <option value="">All tags</option>
+            </select>
+          </div>
+          <div class="field field-fav-filter desktop-only-action">
+            <button
+              type="button"
+              id="fav-filter-btn"
+              class="btn btn-soft btn-fav-toggle"
+              aria-pressed="false"
+            >
+              <svg class="star-icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M12 2.5l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.39 6.16 20.46l1.11-6.5-4.72-4.6 6.53-.95L12 2.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"></path>
+              </svg>
+              <span id="fav-filter-label">Favourites only</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
   </nav>
 
-  <main id="main-content" tabindex="-1" class="workspace">
-    <p id="live-status" class="status-bar" role="status" aria-live="polite" aria-atomic="true">
+  <main id="main-content" tabindex="-1" class="workspace" data-mobile-view="list">
+    <p id="live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true">
       Loading offline vault…
     </p>
 
@@ -108,51 +169,77 @@
 
     <div class="workspace-grid">
       <section class="doc-list-pane" aria-labelledby="results-heading">
-        <h2 id="results-heading" class="pane-heading" tabindex="-1">
-          Documents (<span id="doc-count">0</span>)
-        </h2>
+        <div class="list-pane-header">
+          <h2 id="results-heading" class="pane-heading" tabindex="-1">
+            Notes <span id="doc-count" class="pane-count">0</span>
+          </h2>
+          <span id="unsynced-summary" class="unsynced-summary" hidden></span>
+        </div>
         <p id="doc-list-empty" class="empty-hint" hidden>
-          No matching documents found. Try clearing your search or filters, or select New Note to add one.
+          No matching notes found. Try clearing your search or filters, or create a new note.
         </p>
         <ul id="doc-list" class="doc-list"></ul>
       </section>
 
       <section class="reader-pane" aria-labelledby="reader-heading">
+        <div class="reader-mobile-nav mobile-only-action">
+          <button type="button" id="back-to-list-btn" class="btn btn-ghost back-to-list-btn">
+            <svg class="action-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M15 18l-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            <span>All notes</span>
+          </button>
+        </div>
+
         <div class="reader-header">
           <div class="reader-title-group">
-            <button type="button" id="back-to-list-btn" class="btn btn-ghost back-to-list-btn mobile-only-action">
-              <svg class="action-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <path d="M15 18l-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path>
-              </svg>
-              <span>Back to list</span>
-            </button>
-            <h2 id="reader-heading" class="doc-title" tabindex="-1">Select a document</h2>
+            <h2 id="reader-heading" class="doc-title" tabindex="-1">Select a note</h2>
             <div id="doc-meta" class="doc-meta" hidden></div>
           </div>
           <div id="reader-actions" class="reader-actions" hidden>
             <button
               type="button"
               id="fav-btn"
-              class="btn btn-secondary btn-fav-toggle"
+              class="btn btn-soft btn-fav-toggle"
               aria-pressed="false"
               hidden
             >
-              <svg class="star-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <svg class="star-icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                 <path d="M12 2.5l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.39 6.16 20.46l1.11-6.5-4.72-4.6 6.53-.95L12 2.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"></path>
               </svg>
               <span id="fav-btn-label">Favourite</span>
             </button>
-            <button type="button" id="edit-btn" class="btn btn-secondary" hidden>Edit Note</button>
-            <button type="button" id="rename-move-btn" class="btn btn-secondary" hidden>Move / Rename</button>
-            <button type="button" id="download-note-btn" class="btn btn-secondary" hidden>Download .txt</button>
-            <button type="button" id="delete-doc-btn" class="btn btn-secondary" hidden>Delete</button>
+            <button type="button" id="edit-btn" class="btn btn-soft" hidden>
+              <svg class="action-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              <span>Edit</span>
+            </button>
+            <button type="button" id="rename-move-btn" class="btn btn-soft" aria-label="Move or rename" hidden>
+              <svg class="action-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              <span>Move</span>
+            </button>
+            <button type="button" id="download-note-btn" class="btn btn-soft" aria-label="Download note as text" hidden>
+              <svg class="action-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              <span id="download-note-label">Download</span>
+            </button>
+            <button type="button" id="delete-doc-btn" class="btn btn-soft btn-soft-danger" hidden>
+              <svg class="action-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              <span>Delete</span>
+            </button>
           </div>
         </div>
 
         <div id="reader-empty" class="reader-empty">
           <p>
-            Choose a note, PDF, or image from the document list to view it offline,
-            or select <strong>New Note</strong> to create a note or import local files.
+            Choose a note, PDF, or image from your list to read it offline,
+            or select <strong>New</strong> to jot down a quick thought.
           </p>
         </div>
 
@@ -168,16 +255,16 @@
               <ul id="checklist-items" class="checklist-list"></ul>
               <form id="add-checklist-form" class="add-checklist-form">
                 <div class="field">
-                  <label for="add-checklist-input">Add checklist item</label>
+                  <label for="add-checklist-input" class="sr-only">Add checklist item</label>
                   <div class="add-checklist-row">
                     <input
                       id="add-checklist-input"
                       name="checklistText"
                       type="text"
                       autocomplete="off"
-                      placeholder="Add an item…"
+                      placeholder="Add a checklist item…"
                     >
-                    <button type="submit" id="add-checklist-btn" class="btn btn-secondary">Add</button>
+                    <button type="submit" id="add-checklist-btn" class="btn btn-soft">Add</button>
                   </div>
                 </div>
               </form>
@@ -207,7 +294,7 @@
                   accept=".pdf,image/*"
                   class="sr-only sr-only-input"
                 >
-                <label for="note-attach-input" class="btn btn-secondary file-upload-label">
+                <label for="note-attach-input" class="btn btn-soft file-upload-label">
                   Attach PDF or photo
                 </label>
               </div>
@@ -224,7 +311,7 @@
                 >Open PDF</a>
                 <a
                   id="download-pdf-link"
-                  class="btn btn-secondary"
+                  class="btn btn-soft"
                   href="#main-content"
                   download
                 >Download PDF</a>
@@ -256,7 +343,7 @@
               <div class="pdf-actions">
                 <a
                   id="download-image-link"
-                  class="btn btn-secondary"
+                  class="btn btn-soft"
                   href="#main-content"
                   download
                 >Download image</a>
@@ -271,25 +358,7 @@
           <div id="doc-edit-view" class="doc-edit-view" hidden>
             <form id="edit-form" class="edit-form">
               <div class="field">
-                <label for="edit-tags-input">Tags (optional)</label>
-                <p id="edit-tags-hint" class="field-hint">
-                  Comma-separated tags (e.g. <code>home, boiler</code>). Inline <code>#tags</code> in the note body are also detected automatically.
-                </p>
-                <input
-                  id="edit-tags-input"
-                  name="tags"
-                  type="text"
-                  autocomplete="off"
-                  aria-describedby="edit-tags-hint"
-                  placeholder="e.g. home, boiler, warranty"
-                >
-              </div>
-
-              <div class="field">
                 <label for="edit-textarea">Note content</label>
-                <p id="edit-hint" class="field-hint">
-                  Plain text note. Add optional <code>#tags</code> anywhere (e.g. <code>#home #boiler</code>). Saving updates your local offline vault immediately.
-                </p>
                 <textarea
                   id="edit-textarea"
                   name="content"
@@ -297,7 +366,30 @@
                   aria-describedby="edit-hint"
                   spellcheck="true"
                 ></textarea>
+                <p id="edit-hint" class="field-hint">
+                  Plain text note. Saving updates your local offline vault immediately.
+                </p>
               </div>
+
+              <details id="edit-tags-details" class="optional-details">
+                <summary class="optional-summary">Tags (optional)</summary>
+                <div class="optional-details-body">
+                  <div class="field">
+                    <label for="edit-tags-input">Tags</label>
+                    <input
+                      id="edit-tags-input"
+                      name="tags"
+                      type="text"
+                      autocomplete="off"
+                      aria-describedby="edit-tags-hint"
+                      placeholder="e.g. home, boiler, warranty"
+                    >
+                    <p id="edit-tags-hint" class="field-hint">
+                      Comma-separated tags. Inline <code>#tags</code> in the note body are also detected automatically.
+                    </p>
+                  </div>
+                </div>
+              </details>
 
               <div id="edit-privacy-alert" class="privacy-alert" role="alert" hidden>
                 <p class="privacy-alert-title">Privacy check flagged potential reference patterns</p>
@@ -315,7 +407,7 @@
 
               <div class="form-actions">
                 <button type="submit" id="save-note-btn" class="btn btn-primary">Save Note</button>
-                <button type="button" id="cancel-edit-btn" class="btn btn-secondary">Cancel</button>
+                <button type="button" id="cancel-edit-btn" class="btn btn-soft">Cancel</button>
               </div>
             </form>
           </div>
@@ -325,7 +417,7 @@
   </main>
 
   <footer class="app-footer">
-    <p>cdp-brain PWA • v0.9.0 • Offline-First • Zero Backend</p>
+    <p>cdp-brain PWA • v0.10.0 • Offline-First • Zero Backend</p>
     <p class="footer-note">
       Keep passwords, recovery codes, and sensitive government IDs in a dedicated password manager.
     </p>
@@ -333,7 +425,7 @@
 
   <!-- Sticky Mobile Bottom Bar (< 900px only) -->
   <nav id="mobile-bottom-bar" class="mobile-bottom-bar" aria-label="Quick actions">
-    <button type="button" id="mob-all-btn" class="mob-bar-btn">
+    <button type="button" id="mob-all-btn" class="mob-bar-btn" aria-current="page">
       <svg class="mob-bar-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
         <path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
       </svg>
@@ -364,8 +456,8 @@
   <dialog id="new-note-dialog" class="modal-dialog" closedby="any" aria-labelledby="new-note-title">
     <div class="dialog-surface">
       <div class="dialog-header">
-        <h2 id="new-note-title" class="dialog-title">New Note or Import Files</h2>
-        <button type="button" id="close-new-note-btn" class="btn btn-secondary">Close</button>
+        <h2 id="new-note-title" class="dialog-title">New Note</h2>
+        <button type="button" id="close-new-note-btn" class="btn btn-ghost">Close</button>
       </div>
 
       <form id="new-note-form" class="dialog-form">
@@ -382,55 +474,60 @@
         </div>
 
         <div class="field">
-          <label for="new-note-folder-select">Folder</label>
-          <select id="new-note-folder-select" name="folder">
-            <option value="/">Vault root (/)</option>
-            <option value="Home">Home</option>
-            <option value="Personal IDs">Personal IDs</option>
-            <option value="Taxes">Taxes</option>
-            <option value="Travel">Travel</option>
-          </select>
-        </div>
-
-        <div class="field">
-          <label for="new-note-new-folder-input">Or create new folder (optional)</label>
-          <p id="new-note-new-folder-hint" class="field-hint">
-            Enter a folder name (e.g. <code>Medical</code> or <code>Home/Appliances</code>) to save this note or imported files into a new folder.
-          </p>
-          <input
-            id="new-note-new-folder-input"
-            name="newFolder"
-            type="text"
-            autocomplete="off"
-            aria-describedby="new-note-new-folder-hint"
-            placeholder="e.g. Medical or Home/Appliances"
-          >
-        </div>
-
-        <div class="field">
-          <label for="new-note-tags-input">Tags (optional)</label>
-          <p id="new-note-tags-hint" class="field-hint">
-            Comma-separated tags (e.g. <code>home, boiler</code>). Inline <code>#tags</code> in your note are also added.
-          </p>
-          <input
-            id="new-note-tags-input"
-            name="tags"
-            type="text"
-            autocomplete="off"
-            aria-describedby="new-note-tags-hint"
-            placeholder="e.g. home, boiler, checklist"
-          >
-        </div>
-
-        <div class="field">
           <label for="new-note-body-input">Notes</label>
           <textarea
             id="new-note-body-input"
             name="body"
             rows="6"
-            placeholder="Write plain text. Optional inline #tags (e.g. #home #boiler) are also recognized."
+            placeholder="Write a quick thought, reference, or list…"
           ></textarea>
         </div>
+
+        <details id="new-note-org-details" class="optional-details">
+          <summary id="new-note-org-summary" class="optional-summary">Folder &amp; tags (optional)</summary>
+          <div class="optional-details-body">
+            <div class="field">
+              <label for="new-note-folder-select">Folder</label>
+              <select id="new-note-folder-select" name="folder">
+                <option value="/">Vault root (/)</option>
+                <option value="Home">Home</option>
+                <option value="Personal IDs">Personal IDs</option>
+                <option value="Taxes">Taxes</option>
+                <option value="Travel">Travel</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="new-note-new-folder-input">Or create new folder</label>
+              <input
+                id="new-note-new-folder-input"
+                name="newFolder"
+                type="text"
+                autocomplete="off"
+                aria-describedby="new-note-new-folder-hint"
+                placeholder="e.g. Medical or Home/Appliances"
+              >
+              <p id="new-note-new-folder-hint" class="field-hint">
+                Optional custom folder path for this note or imported files.
+              </p>
+            </div>
+
+            <div class="field">
+              <label for="new-note-tags-input">Tags</label>
+              <input
+                id="new-note-tags-input"
+                name="tags"
+                type="text"
+                autocomplete="off"
+                aria-describedby="new-note-tags-hint"
+                placeholder="e.g. home, boiler, checklist"
+              >
+              <p id="new-note-tags-hint" class="field-hint">
+                Comma-separated tags. Inline <code>#tags</code> in your note are also added.
+              </p>
+            </div>
+          </div>
+        </details>
 
         <div id="new-note-privacy-alert" class="privacy-alert" role="alert" hidden>
           <p class="privacy-alert-title">Privacy check flagged potential reference patterns</p>
@@ -447,15 +544,15 @@
         <div id="new-note-error" class="inline-error" role="alert" hidden></div>
 
         <div class="form-actions">
-          <button type="submit" id="create-note-submit-btn" class="btn btn-primary">Create Note</button>
-          <button type="button" id="cancel-new-note-btn" class="btn btn-secondary">Cancel</button>
+          <button type="submit" id="create-note-submit-btn" class="btn btn-primary">Save Note</button>
+          <button type="button" id="cancel-new-note-btn" class="btn btn-soft">Cancel</button>
         </div>
       </form>
 
       <div class="dialog-divider">
         <h3 class="dialog-subheading">Import local files</h3>
         <p class="field-hint">
-          Add local plain-text (<code>.txt</code>, <code>.md</code>), <code>.pdf</code>, or image files into the folder selected above.
+          Add local plain-text (<code>.txt</code>, <code>.md</code>), <code>.pdf</code>, or image files into your vault.
         </p>
         <div class="file-picker">
           <input
@@ -465,7 +562,7 @@
             accept=".txt,.md,.pdf,image/*"
             class="sr-only sr-only-input"
           >
-          <label for="dialog-file-input" class="btn btn-secondary file-upload-label">
+          <label for="dialog-file-input" class="btn btn-soft file-upload-label">
             Choose local files (.txt, .md, .pdf, images)
           </label>
         </div>
@@ -478,7 +575,7 @@
     <div class="dialog-surface">
       <div class="dialog-header">
         <h2 id="settings-title" class="dialog-title">Settings &amp; Sync</h2>
-        <button type="button" id="close-settings-btn" class="btn btn-secondary">Close</button>
+        <button type="button" id="close-settings-btn" class="btn btn-ghost">Close</button>
       </div>
 
       <section class="dialog-section" aria-labelledby="drive-sync-heading">
@@ -533,9 +630,9 @@
           <div class="form-actions">
             <button type="button" id="connect-drive-btn" class="btn btn-primary">Connect Google Drive</button>
             <button type="button" id="settings-sync-btn" class="btn btn-primary" hidden>Sync Now</button>
-            <button type="button" id="force-sync-btn" class="btn btn-secondary" hidden>Force Full Re-Sync</button>
-            <button type="button" id="disconnect-drive-btn" class="btn btn-secondary" hidden>Disconnect</button>
-            <button type="submit" id="save-settings-btn" class="btn btn-secondary">Save Settings</button>
+            <button type="button" id="force-sync-btn" class="btn btn-soft" hidden>Force Full Re-Sync</button>
+            <button type="button" id="disconnect-drive-btn" class="btn btn-soft" hidden>Disconnect</button>
+            <button type="submit" id="save-settings-btn" class="btn btn-soft">Save Settings</button>
           </div>
         </form>
 
@@ -589,7 +686,7 @@
               multiple
               class="sr-only sr-only-input"
             >
-            <label for="import-notion-folder-input" class="btn btn-secondary file-upload-label">
+            <label for="import-notion-folder-input" class="btn btn-soft file-upload-label">
               Import Notion Folder
             </label>
           </div>
@@ -615,7 +712,7 @@
             <button type="button" id="apply-notion-import-btn" class="btn btn-primary">
               Apply Notion Import
             </button>
-            <button type="button" id="cancel-notion-import-btn" class="btn btn-secondary">
+            <button type="button" id="cancel-notion-import-btn" class="btn btn-soft">
               Cancel Preview
             </button>
           </div>
@@ -636,16 +733,16 @@
               accept=".txt,.md,.pdf,image/*"
               class="sr-only sr-only-input"
             >
-            <label for="settings-import-files-input" class="btn btn-secondary file-upload-label">
+            <label for="settings-import-files-input" class="btn btn-soft file-upload-label">
               Import Local Files (.txt / .md / .pdf)
             </label>
           </div>
 
-          <button type="button" id="export-zip-btn" class="btn btn-secondary">
+          <button type="button" id="export-zip-btn" class="btn btn-soft">
             Export Plain Files (.zip)
           </button>
 
-          <button type="button" id="export-backup-btn" class="btn btn-secondary">
+          <button type="button" id="export-backup-btn" class="btn btn-soft">
             Export Offline Backup (.json)
           </button>
 
@@ -656,12 +753,12 @@
               accept=".json,application/json"
               class="sr-only sr-only-input"
             >
-            <label for="import-backup-input" class="btn btn-secondary file-upload-label">
+            <label for="import-backup-input" class="btn btn-soft file-upload-label">
               Import Backup (.json)
             </label>
           </div>
 
-          <button type="button" id="download-index-btn" class="btn btn-secondary">
+          <button type="button" id="download-index-btn" class="btn btn-soft">
             Download _index.md
           </button>
         </div>
@@ -673,8 +770,8 @@
   <dialog id="move-note-dialog" class="modal-dialog" closedby="any" aria-labelledby="move-note-title">
     <div class="dialog-surface">
       <div class="dialog-header">
-        <h2 id="move-note-title" class="dialog-title">Move or Rename Document</h2>
-        <button type="button" id="close-move-note-btn" class="btn btn-secondary">Close</button>
+        <h2 id="move-note-title" class="dialog-title">Move or Rename</h2>
+        <button type="button" id="close-move-note-btn" class="btn btn-ghost">Close</button>
       </div>
 
       <form id="move-note-form" class="dialog-form">
@@ -682,9 +779,6 @@
 
         <div class="field">
           <label for="move-note-title-input">Title</label>
-          <p id="move-note-title-hint" class="field-hint">
-            Updates the display title without breaking links or attachments.
-          </p>
           <input
             id="move-note-title-input"
             name="title"
@@ -694,6 +788,9 @@
             aria-describedby="move-note-title-hint"
             placeholder="e.g. Boiler Service Checklist"
           >
+          <p id="move-note-title-hint" class="field-hint">
+            Updates the display title without breaking links or attachments.
+          </p>
         </div>
 
         <div class="field">
@@ -709,9 +806,6 @@
 
         <div class="field">
           <label for="move-note-new-folder-input">Or create new folder (optional)</label>
-          <p id="move-note-new-folder-hint" class="field-hint">
-            Enter a new folder name (e.g. <code>Medical</code> or <code>Home/Appliances</code>) to override the folder dropdown above.
-          </p>
           <input
             id="move-note-new-folder-input"
             name="newFolder"
@@ -720,13 +814,13 @@
             aria-describedby="move-note-new-folder-hint"
             placeholder="e.g. Medical or Home/Appliances"
           >
+          <p id="move-note-new-folder-hint" class="field-hint">
+            Enter a new folder name (e.g. <code>Medical</code> or <code>Home/Appliances</code>) to override the folder dropdown above.
+          </p>
         </div>
 
         <div class="field">
           <label for="move-note-tags-input">Tags (optional)</label>
-          <p id="move-note-tags-hint" class="field-hint">
-            Comma-separated tags (e.g. <code>home, manuals</code>). Works for notes, PDFs, and images.
-          </p>
           <input
             id="move-note-tags-input"
             name="tags"
@@ -735,13 +829,16 @@
             aria-describedby="move-note-tags-hint"
             placeholder="e.g. home, taxes, travel"
           >
+          <p id="move-note-tags-hint" class="field-hint">
+            Comma-separated tags (e.g. <code>home, manuals</code>). Works for notes, PDFs, and images.
+          </p>
         </div>
 
         <div id="move-note-error" class="inline-error" role="alert" hidden></div>
 
         <div class="form-actions">
-          <button type="submit" id="save-move-note-btn" class="btn btn-primary">Save Move / Rename</button>
-          <button type="button" id="cancel-move-note-btn" class="btn btn-secondary">Cancel</button>
+          <button type="submit" id="save-move-note-btn" class="btn btn-primary">Save Changes</button>
+          <button type="button" id="cancel-move-note-btn" class="btn btn-soft">Cancel</button>
         </div>
       </form>
     </div>
@@ -751,8 +848,8 @@
   <dialog id="delete-doc-dialog" class="modal-dialog" closedby="any" aria-labelledby="delete-doc-title">
     <div class="dialog-surface">
       <div class="dialog-header">
-        <h2 id="delete-doc-title" class="dialog-title">Delete Document</h2>
-        <button type="button" id="close-delete-doc-btn" class="btn btn-secondary">Close</button>
+        <h2 id="delete-doc-title" class="dialog-title">Delete Note</h2>
+        <button type="button" id="close-delete-doc-btn" class="btn btn-ghost">Close</button>
       </div>
 
       <form id="delete-doc-form" class="dialog-form">
@@ -771,8 +868,8 @@
         <div id="delete-doc-error" class="inline-error" role="alert" hidden></div>
 
         <div class="form-actions">
-          <button type="button" id="cancel-delete-doc-btn" class="btn btn-secondary" autofocus>Cancel</button>
-          <button type="submit" id="confirm-delete-doc-btn" class="btn btn-danger">Delete Document</button>
+          <button type="button" id="cancel-delete-doc-btn" class="btn btn-soft" autofocus>Cancel</button>
+          <button type="submit" id="confirm-delete-doc-btn" class="btn btn-danger">Delete</button>
         </div>
       </form>
     </div>

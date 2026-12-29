@@ -5,33 +5,37 @@ Serves `pwa/` on an ephemeral `127.0.0.1:0` static HTTP server (with proper MIME
 for `.webmanifest`, `.js`, and `.mjs`) and validates:
   - PWA basics: `manifest.webmanifest` (valid JSON, `name == "cdp-brain"`,
     `display: standalone`, valid `share_target` with `action`/`method`/`params`,
-    reachable icons) and `sw.js` (`200 OK` with `CACHE_NAME = cdp-brain-pwa-v7`)
+    reachable icons) and `sw.js` (`200 OK` with `CACHE_NAME = cdp-brain-pwa-v8`)
   - axe-core WCAG 2.0 / 2.1 / 2.2 Level A, AA, and best-practice tags (`bypass_csp=True`)
   - Mobile (390x844, has_touch=True) and Desktop (1280x800) in Light & Dark modes
-  - Key PWA states (8 states): initial load (starter vault seeded in IndexedDB), active
-    search, plain-text/Markdown reader, plain-text/Markdown editor, open
-    `#move-note-dialog`, open `#delete-doc-dialog`, open `#new-note-dialog`, and open
-    `#settings-dialog` (with expanded `<details>` OAuth setup guide)
+  - Key PWA states (9 states): initial load (starter vault seeded in IndexedDB; mobile
+    starts in list view with reader hidden), expanded collapsible `#filters-drawer`
+    (`#folder-filter` & `#tag-filter`), live pill search active, plain-text/Markdown
+    reader (mobile detail view with `#back-to-list-btn`), plain-text/Markdown editor,
+    open `#move-note-dialog`, open `#delete-doc-dialog`, open `#new-note-dialog`, and
+    open `#settings-dialog` (with expanded `<details>` OAuth setup guide)
   - Mobile touch target size (>=48x48px across all visible controls including
-    `#mobile-bottom-bar`, `#fav-strip`, checklist labels/checkboxes, and attachment
-    controls) and zero overlap between visible controls (allowing the fixed
-    `#mobile-bottom-bar` to overlay scrolled-underneath body items while strictly
-    enforcing 0 overlaps inside `#mobile-bottom-bar` and 0 overlaps between normal
-    page controls, plus open `<dialog>` scoping)
+    `#mobile-bottom-bar`, `#fav-strip`, `#filters-drawer` controls, checklist
+    labels/checkboxes, and attachment controls) and zero overlap between visible
+    controls (allowing the fixed `#mobile-bottom-bar` to overlay scrolled-underneath
+    body items while strictly enforcing 0 overlaps inside `#mobile-bottom-bar` and 0
+    overlaps between normal page controls, plus open `<dialog>` scoping)
   - Sticky `#mobile-bottom-bar` responsive check: visible at 390x844 (4 >=48x48px
     buttons, 0 internal overlaps, and `#mob-new-btn` dialog focus return) and hidden
     at 1280x800
   - 320px reflow (WCAG 1.4.10) with zero horizontal overflow across all states
-  - Keyboard first-Tab skip link visibility + focus outline, and ALL 4 `<dialog>`s
+  - Keyboard first-Tab skip link visibility + focus outline, ALL 4 `<dialog>`s
     (`#new-note-dialog`, `#settings-dialog`, `#move-note-dialog`, `#delete-doc-dialog`)
-    focus-inside, Escape dismissal, and focus return to their trigger buttons
+    focus-inside, Escape dismissal, and focus return to their trigger buttons, plus
+    desktop `#filters-drawer` `#fav-filter-btn` toggle check
   - `prefers-reduced-motion: reduce` and `forced-colors: active` behavior
   - Screen-reader handoff: Playwright `aria_snapshot()`, CDP `Accessibility.getFullAXTree`
     (named landmarks, h1, controls, and `modal: true` + named dialog role on all 4 open
     `<dialog>`s), `[aria-live]` `MutationObserver` announcements on search and
-    document open, Favourites toggle checks (`#fav-btn` and `#fav-filter-btn`), and
-    interactive Checklist checks (`"Eurostar Packing Checklist"` `#doc-checklist-section`
-    checkbox toggle + `[aria-live="polite"]` announcement + `#add-checklist-input`)
+    document open, Favourites toggle checks (`#fav-btn` and `#mob-fav-btn` /
+    `#fav-filter-btn`), and interactive Checklist checks (`"Eurostar Packing Checklist"`
+    `#doc-checklist-section` checkbox toggle + `[aria-live="polite"]` announcement +
+    `#add-checklist-input`)
 """
 
 from __future__ import annotations
@@ -53,7 +57,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PWA_DIR = REPO_ROOT / "pwa"
 AXE_JS_PATH = REPO_ROOT / "node_modules" / "axe-core" / "axe.min.js"
 EXPECTED_MANIFEST_NAME = "cdp-brain"
-EXPECTED_SW_CACHE_NAME = "cdp-brain-pwa-v7"
+EXPECTED_SW_CACHE_NAME = "cdp-brain-pwa-v8"
 TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 
 
@@ -500,6 +504,73 @@ def _attach_pageerror_collector(page: Page, label: str, extra_issues: list[tuple
     page.on("pageerror", lambda err: extra_issues.append((f"{label}:pageerror", str(err))))
 
 
+def _is_mobile_viewport(page: Page) -> bool:
+    vp = page.viewport_size
+    return bool(vp and vp.get("width", 1280) < 900)
+
+
+def _return_to_list_if_needed(page: Page) -> bool:
+    """On mobile detail view (< 900px), tap `#back-to-list-btn` to return to the list view."""
+    back_btn = page.locator("#back-to-list-btn")
+    if back_btn.count() > 0 and back_btn.first.is_visible():
+        _scroll_center_if_needed(back_btn.first)
+        back_btn.first.click()
+        try:
+            back_btn.first.wait_for(state="hidden", timeout=3000)
+        except Exception:  # noqa: BLE001
+            pass
+        page.wait_for_timeout(200)
+        return True
+    return False
+
+
+def _set_filters_drawer_open(page: Page, desired_open: bool) -> bool:
+    """Expand or collapse `#filters-drawer` via `#filters-toggle-btn` and verify `aria-expanded`."""
+    _return_to_list_if_needed(page)
+    toggle = page.locator("#filters-toggle-btn")
+    if toggle.count() == 0 or not toggle.first.is_visible():
+        return False
+    currently_expanded = toggle.first.get_attribute("aria-expanded") == "true"
+    if currently_expanded != desired_open:
+        _scroll_center_if_needed(toggle.first)
+        toggle.first.click()
+        page.wait_for_timeout(200)
+    final_expanded = toggle.first.get_attribute("aria-expanded") == "true"
+    drawer = page.locator("#filters-drawer")
+    if desired_open:
+        drawer_visible = drawer.count() > 0 and drawer.first.is_visible()
+        folder = page.locator("#folder-filter")
+        tag = page.locator("#tag-filter")
+        folder_visible = folder.count() > 0 and folder.first.is_visible()
+        tag_visible = tag.count() > 0 and tag.first.is_visible()
+        return final_expanded and drawer_visible and folder_visible and tag_visible
+    drawer_hidden = drawer.count() == 0 or not drawer.first.is_visible()
+    return (not final_expanded) and drawer_hidden
+
+
+def _locate_fav_filter_button(page: Page) -> tuple[Locator | None, bool]:
+    """Return the active Favourites filter toggle (`#mob-fav-btn` on mobile, `#fav-filter-btn` on desktop).
+
+    When `#fav-filter-btn` lives inside the collapsible `#filters-drawer` on desktop,
+    automatically expands `#filters-toggle-btn` so the button is visible and returns
+    `expanded_drawer=True` so callers can collapse it cleanly afterward.
+    """
+    mob_fav = page.locator("#mob-fav-btn")
+    if mob_fav.count() > 0 and mob_fav.first.is_visible():
+        return mob_fav.first, False
+
+    fav_filter = page.locator("#fav-filter-btn")
+    if fav_filter.count() > 0 and fav_filter.first.is_visible():
+        return fav_filter.first, False
+
+    if _set_filters_drawer_open(page, True):
+        if fav_filter.count() > 0 and fav_filter.first.is_visible():
+            return fav_filter.first, True
+        _set_filters_drawer_open(page, False)
+
+    return None, False
+
+
 def _locate_search_input(page: Page) -> Locator | None:
     for locator in (
         page.locator("#search-input"),
@@ -512,8 +583,10 @@ def _locate_search_input(page: Page) -> Locator | None:
 
 
 def _run_search(page: Page, query: str) -> bool:
+    """Return to mobile list view if needed, fill `#search-input`, press Enter, and wait for debounce."""
+    _return_to_list_if_needed(page)
     inp = _locate_search_input(page)
-    if inp is None:
+    if inp is None or not inp.is_visible():
         return False
     _scroll_center_if_needed(inp)
     inp.fill(query)
@@ -523,7 +596,13 @@ def _run_search(page: Page, query: str) -> bool:
 
 
 def _open_doc(page: Page, title_text: str) -> bool:
-    """Click a visible document item in the vault document list matching *title_text*."""
+    """Click a visible document item in the vault document list matching *title_text*.
+
+    Returns to mobile list view first if currently in detail view, then taps the note
+    card and waits for `#reader-heading` (plus `#back-to-list-btn` on mobile) to become
+    visible.
+    """
+    _return_to_list_if_needed(page)
     candidates = [
         page.locator(f'#doc-list button:has-text("{title_text}")'),
         page.locator(f'ul button:has-text("{title_text}")'),
@@ -537,7 +616,16 @@ def _open_doc(page: Page, title_text: str) -> bool:
             if candidate.is_visible():
                 _scroll_center_if_needed(candidate)
                 candidate.click()
-                page.wait_for_timeout(250)
+                try:
+                    page.locator("#reader-heading").first.wait_for(state="visible", timeout=3000)
+                except Exception:  # noqa: BLE001
+                    return False
+                if _is_mobile_viewport(page):
+                    try:
+                        page.locator("#back-to-list-btn").first.wait_for(state="visible", timeout=3000)
+                    except Exception:  # noqa: BLE001
+                        return False
+                page.wait_for_timeout(200)
                 return True
     return False
 
@@ -580,7 +668,7 @@ def _locate_new_note_button(page: Page) -> Locator | None:
     for loc in (
         page.locator("#mob-new-btn"),
         page.locator("#new-note-btn"),
-        page.get_by_role("button", name=re.compile(r"new note", re.I)),
+        page.get_by_role("button", name=re.compile(r"new(\s+note)?", re.I)),
         page.locator('button:has-text("New Note")'),
     ):
         for i in range(loc.count()):
@@ -610,8 +698,9 @@ def _locate_settings_button(page: Page) -> Locator | None:
 def _locate_rename_move_button(page: Page) -> Locator | None:
     for loc in (
         page.locator("#rename-move-btn"),
-        page.get_by_role("button", name=re.compile(r"move\s*/\s*rename|rename\s*/\s*move", re.I)),
+        page.get_by_role("button", name=re.compile(r"^move(\s*/\s*rename)?$|rename\s*/\s*move", re.I)),
         page.locator('button:has-text("Move / Rename")'),
+        page.locator('button:has-text("Move")'),
     ):
         if loc.count() > 0 and loc.first.is_visible():
             return loc.first
@@ -688,7 +777,7 @@ def _audit_all_states(
     *,
     check_touch_targets: bool = False,
 ) -> None:
-    """Run axe-core (and optional mobile target/overlap checks) across all 8 key PWA states."""
+    """Run axe-core (and optional mobile target/overlap checks) across all 9 key PWA states."""
 
     def _maybe_check_targets(state_name: str) -> None:
         if not check_touch_targets:
@@ -697,25 +786,59 @@ def _audit_all_states(
         if t["sizeIssues"] or t["overlaps"] or t["overflow"]:
             extra_issues.append((f"{prefix}:{state_name}:targets-overlap", t))
 
-    # State 1: Initial load (starter vault seeded in IndexedDB)
+    # State 1: Initial load (starter vault seeded in IndexedDB; mobile starts in list view)
+    if _is_mobile_viewport(page):
+        list_visible = page.locator("#doc-list").count() > 0 and page.locator("#doc-list").first.is_visible()
+        reader_visible = (
+            page.locator("#reader-heading").count() > 0
+            and page.locator("#reader-heading").first.is_visible()
+        )
+        if not list_visible or reader_visible:
+            extra_issues.append(
+                (
+                    f"{prefix}:initial-load:mobile-list-view",
+                    {"listVisible": list_visible, "readerVisible": reader_visible},
+                )
+            )
     run_axe(page, axe_source, f"{prefix}:initial-load", violations, incomplete)
     _maybe_check_targets("initial-load")
 
-    # State 2: Active search query
+    # State 2: Collapsible `#filters-drawer` expanded (`#folder-filter` & `#tag-filter` audited), then collapsed
+    filters_toggle = page.locator("#filters-toggle-btn")
+    initial_filters_expanded = (
+        filters_toggle.count() > 0 and filters_toggle.first.get_attribute("aria-expanded") == "true"
+    )
+    if initial_filters_expanded:
+        extra_issues.append(
+            (f"{prefix}:filters-drawer:initial", "#filters-toggle-btn should start with aria-expanded='false'")
+        )
+    if _set_filters_drawer_open(page, True):
+        run_axe(page, axe_source, f"{prefix}:filters-drawer", violations, incomplete)
+        _maybe_check_targets("filters-drawer")
+        if not _set_filters_drawer_open(page, False):
+            extra_issues.append(
+                (f"{prefix}:filters-drawer:collapse", "Could not collapse '#filters-drawer' cleanly")
+            )
+    else:
+        extra_issues.append(
+            (f"{prefix}:filters-drawer:expand", "Could not expand '#filters-drawer' via '#filters-toggle-btn'")
+        )
+
+    # State 3: Active live pill search query
     if _run_search(page, "boiler"):
         run_axe(page, axe_source, f"{prefix}:search-active", violations, incomplete)
         _maybe_check_targets("search-active")
     else:
         extra_issues.append((f"{prefix}:search-active", "Could not find search input"))
 
-    # State 3: Plain-text / Markdown reader view
+    # State 4: Plain-text / Markdown reader view (opens detail view on mobile)
     if _open_doc(page, "Boiler Manual Notes"):
         run_axe(page, axe_source, f"{prefix}:markdown-reader", violations, incomplete)
         _maybe_check_targets("markdown-reader")
     else:
         extra_issues.append((f"{prefix}:markdown-reader", "Could not open 'Boiler Manual Notes'"))
 
-    # State 4: Plain-text / Markdown editor mode
+    # State 5: Plain-text / Markdown editor mode
     if _enter_edit_mode(page):
         run_axe(page, axe_source, f"{prefix}:markdown-editor", violations, incomplete)
         _maybe_check_targets("markdown-editor")
@@ -723,7 +846,7 @@ def _audit_all_states(
     else:
         extra_issues.append((f"{prefix}:markdown-editor", "Could not enter Markdown editor mode"))
 
-    # State 5: Open `#move-note-dialog` modal (close via Escape without renaming)
+    # State 6: Open `#move-note-dialog` modal (close via Escape without renaming)
     if _open_dialog_via_trigger(page, _locate_rename_move_button(page), "#move-note-dialog"):
         run_axe(page, axe_source, f"{prefix}:move-note-dialog", violations, incomplete)
         _maybe_check_targets("move-note-dialog")
@@ -731,7 +854,7 @@ def _audit_all_states(
     else:
         extra_issues.append((f"{prefix}:move-note-dialog", "Could not open '#move-note-dialog'"))
 
-    # State 6: Open `#delete-doc-dialog` modal (close via Escape without deleting)
+    # State 7: Open `#delete-doc-dialog` modal (close via Escape without deleting)
     if _open_dialog_via_trigger(page, _locate_delete_doc_button(page), "#delete-doc-dialog"):
         run_axe(page, axe_source, f"{prefix}:delete-doc-dialog", violations, incomplete)
         _maybe_check_targets("delete-doc-dialog")
@@ -739,10 +862,13 @@ def _audit_all_states(
     else:
         extra_issues.append((f"{prefix}:delete-doc-dialog", "Could not open '#delete-doc-dialog'"))
 
+    # On mobile, click `#back-to-list-btn` before returning to list/search states
+    _return_to_list_if_needed(page)
+
     # Clear active search filter before global modal audits
     _run_search(page, "")
 
-    # State 7: Open `#new-note-dialog` modal
+    # State 8: Open `#new-note-dialog` modal
     if _open_dialog_via_trigger(page, _locate_new_note_button(page), "#new-note-dialog"):
         run_axe(page, axe_source, f"{prefix}:new-note-dialog", violations, incomplete)
         _maybe_check_targets("new-note-dialog")
@@ -750,7 +876,7 @@ def _audit_all_states(
     else:
         extra_issues.append((f"{prefix}:new-note-dialog", "Could not open '#new-note-dialog'"))
 
-    # State 8: Open `#settings-dialog` modal with expanded `<details>` OAuth setup guide
+    # State 9: Open `#settings-dialog` modal with expanded `<details>` OAuth setup guide
     if _open_dialog_via_trigger(page, _locate_settings_button(page), "#settings-dialog"):
         details_expanded = _expand_settings_oauth_details(page)
         if not details_expanded:
@@ -875,7 +1001,7 @@ def main() -> None:
                     extra_issues,
                     check_touch_targets=True,
                 )
-                audited_states.append(f"mobile-{scheme} (8 states)")
+                audited_states.append(f"mobile-{scheme} (9 states)")
                 ctx.close()
 
             # 2. Desktop audit (1280x800) in LIGHT and DARK schemes + Keyboard / Focus checks
@@ -906,7 +1032,7 @@ def main() -> None:
                     extra_issues,
                     check_touch_targets=False,
                 )
-                audited_states.append(f"desktop-{scheme} (8 states)")
+                audited_states.append(f"desktop-{scheme} (9 states)")
 
                 if scheme == "light":
                     # 2a. First Tab must focus a visible skip link with an explicit focus outline
@@ -990,6 +1116,67 @@ def main() -> None:
                         ),
                     )
 
+                    # 2c. Desktop collapsible `#filters-drawer` -> `#fav-filter-btn` toggle + polite live announcement
+                    desktop_fav_btn, desktop_expanded = _locate_fav_filter_button(page)
+                    desktop_polite = page.evaluate(
+                        """() => {
+                          window.__desktopFavPoliteAnnouncements = [];
+                          const regions = Array.from(document.querySelectorAll('[aria-live="polite"]')).filter(
+                            (el) => !el.closest('dialog')
+                          );
+                          for (const region of regions) {
+                            let lastRaw = (region.textContent || '').trim();
+                            const obs = new MutationObserver(() => {
+                              const txt = (region.textContent || '').trim();
+                              if (txt && txt !== lastRaw) {
+                                window.__desktopFavPoliteAnnouncements.push(txt);
+                              }
+                              lastRaw = txt;
+                            });
+                            obs.observe(region, { childList: true, characterData: true, subtree: true });
+                          }
+                          return { politeRegions: regions.length };
+                        }"""
+                    )
+                    desktop_fav_report: dict[str, object] = {
+                        "expandedDrawer": desktop_expanded,
+                        "buttonFound": desktop_fav_btn is not None,
+                        "buttonId": desktop_fav_btn.get_attribute("id") if desktop_fav_btn is not None else "",
+                        "politeRegions": desktop_polite.get("politeRegions", 0),
+                    }
+                    if desktop_fav_btn is not None and desktop_polite.get("politeRegions", 0) > 0:
+                        d_init = desktop_fav_btn.get_attribute("aria-pressed")
+                        _scroll_center_if_needed(desktop_fav_btn)
+                        desktop_fav_btn.click()
+                        page.wait_for_timeout(200)
+                        d_on = desktop_fav_btn.get_attribute("aria-pressed")
+                        d_ann_on = list(page.evaluate("() => window.__desktopFavPoliteAnnouncements"))
+
+                        desktop_fav_btn.click()
+                        page.wait_for_timeout(200)
+                        d_off = desktop_fav_btn.get_attribute("aria-pressed")
+                        d_ann_off = list(page.evaluate("() => window.__desktopFavPoliteAnnouncements"))
+
+                        toggles_ok = d_init == "false" and d_on == "true" and d_off == "false"
+                        announced_ok = len(d_ann_on) > 0 and len(d_ann_off) > len(d_ann_on)
+                        collapsed_ok = (not desktop_expanded) or _set_filters_drawer_open(page, False)
+                        desktop_fav_report.update(
+                            {
+                                "states": [d_init, d_on, d_off],
+                                "togglesOk": toggles_ok,
+                                "announcedOk": announced_ok,
+                                "collapsedOk": collapsed_ok,
+                                "announcements": d_ann_off,
+                            }
+                        )
+                        if not (toggles_ok and announced_ok and collapsed_ok):
+                            extra_issues.append(("desktop:fav-filter-toggle", desktop_fav_report))
+                    else:
+                        if desktop_expanded:
+                            _set_filters_drawer_open(page, False)
+                        extra_issues.append(("desktop:fav-filter-toggle", desktop_fav_report))
+                    print("DESKTOP_FAV_FILTER_CHECK:", json.dumps(desktop_fav_report, ensure_ascii=False))
+
                 ctx.close()
 
             # 3. 320px Reflow check (WCAG 1.4.10 — 400% zoom on 1280px desktop)
@@ -1007,6 +1194,11 @@ def main() -> None:
                     extra_issues.append((f"reflow-320:{state_name}", sw))
 
             _check_reflow("initial-load")
+            if _set_filters_drawer_open(page, True):
+                _check_reflow("filters-drawer")
+                _set_filters_drawer_open(page, False)
+            else:
+                extra_issues.append(("reflow-320:filters-drawer", "Could not expand '#filters-drawer'"))
             if _run_search(page, "boiler"):
                 _check_reflow("search-active")
             if _open_doc(page, "Boiler Manual Notes"):
@@ -1024,9 +1216,11 @@ def main() -> None:
                 _close_open_dialog(page)
             else:
                 extra_issues.append(("reflow-320:delete-doc-dialog", "Could not open '#delete-doc-dialog'"))
+            _return_to_list_if_needed(page)
             _run_search(page, "")
             if _open_doc(page, "Eurostar Packing Checklist"):
                 _check_reflow("checklist-reader")
+            _return_to_list_if_needed(page)
             if _open_dialog_via_trigger(page, _locate_new_note_button(page), "#new-note-dialog"):
                 _check_reflow("new-note-dialog")
                 _close_open_dialog(page)
@@ -1052,8 +1246,19 @@ def main() -> None:
             _wait_for_vault_ready(page)
             motion_fc = page.evaluate(
                 """() => {
-                  const btn = document.querySelector('button:not([hidden])') || document.querySelector('button');
-                  const inp = document.querySelector('input:not([hidden]):not([type="hidden"])') || document.querySelector('input');
+                  const isVisible = (el) => {
+                    if (!el || el.hidden || el.closest('[hidden]') || el.closest('dialog:not([open])')) return false;
+                    const cs = getComputedStyle(el);
+                    return cs.display !== 'none' && cs.visibility !== 'hidden';
+                  };
+                  const btn =
+                    Array.from(document.querySelectorAll('button')).find(isVisible) ||
+                    document.querySelector('button:not([hidden])') ||
+                    document.querySelector('button');
+                  const inp =
+                    Array.from(document.querySelectorAll('input:not([type="hidden"])')).find(isVisible) ||
+                    document.querySelector('input:not([hidden]):not([type="hidden"])') ||
+                    document.querySelector('input');
                   const bcs = btn ? getComputedStyle(btn) : null;
                   const ics = inp ? getComputedStyle(inp) : null;
                   const maxDurationMs = (str) => {
@@ -1258,12 +1463,12 @@ def main() -> None:
             _check_dialog_ax(_locate_rename_move_button(page), "#move-note-dialog", "moveNoteDialogAX")
             _check_dialog_ax(_locate_delete_doc_button(page), "#delete-doc-dialog", "deleteDocDialogAX")
 
-            # 5e. Favourites interaction check: #fav-btn & #fav-filter-btn aria-pressed + [aria-live="polite"]
+            # 5e. Favourites interaction check: #fav-btn & active Favourites filter toggle
+            #     (`#mob-fav-btn` on mobile or `#fav-filter-btn` inside `#filters-drawer` on desktop)
             _run_search(page, "")
             fav_btn = page.locator("#fav-btn")
             if fav_btn.count() == 0 or not fav_btn.first.is_visible():
                 _open_doc(page, "Boiler Manual Notes")
-            fav_filter_btn = page.locator("#fav-filter-btn")
 
             polite_setup = page.evaluate(
                 """() => {
@@ -1287,14 +1492,16 @@ def main() -> None:
             )
 
             fav_found = fav_btn.count() > 0 and fav_btn.first.is_visible()
-            filter_found = fav_filter_btn.count() > 0 and fav_filter_btn.first.is_visible()
             fav_check: dict[str, object] = {
                 "politeRegions": polite_setup.get("politeRegions", 0),
                 "favBtnVisible": fav_found,
-                "favFilterBtnVisible": filter_found,
+                "favFilterBtnVisible": False,
+                "favFilterTriggerId": "",
             }
 
-            if fav_found and filter_found and polite_setup.get("politeRegions", 0) > 0:
+            if fav_found and polite_setup.get("politeRegions", 0) > 0:
+                # Toggle `#fav-btn` twice while in reader detail view so mobile list transition
+                # triggered by `#mob-fav-btn` (or expanding `#filters-drawer`) never hides `#fav-btn`.
                 fav_initial = fav_btn.first.get_attribute("aria-pressed")
                 _scroll_center_if_needed(fav_btn.first)
                 fav_btn.first.click()
@@ -1302,64 +1509,94 @@ def main() -> None:
                 fav_after_on = fav_btn.first.get_attribute("aria-pressed")
                 ann_after_fav_on = list(page.evaluate("() => window.__srFavPoliteAnnouncements"))
 
-                filter_initial = fav_filter_btn.first.get_attribute("aria-pressed")
-                _scroll_center_if_needed(fav_filter_btn.first)
-                fav_filter_btn.first.click()
-                page.wait_for_timeout(200)
-                filter_after_on = fav_filter_btn.first.get_attribute("aria-pressed")
-                ann_after_filter_on = list(page.evaluate("() => window.__srFavPoliteAnnouncements"))
-
-                _scroll_center_if_needed(fav_filter_btn.first)
-                fav_filter_btn.first.click()
-                page.wait_for_timeout(200)
-                filter_after_off = fav_filter_btn.first.get_attribute("aria-pressed")
-                ann_after_filter_off = list(page.evaluate("() => window.__srFavPoliteAnnouncements"))
-
                 _scroll_center_if_needed(fav_btn.first)
                 fav_btn.first.click()
                 page.wait_for_timeout(200)
                 fav_after_off = fav_btn.first.get_attribute("aria-pressed")
                 ann_after_fav_off = list(page.evaluate("() => window.__srFavPoliteAnnouncements"))
 
-                fav_toggles_ok = (
-                    fav_initial in ("true", "false")
-                    and fav_after_on in ("true", "false")
-                    and fav_after_on != fav_initial
-                    and fav_after_off == fav_initial
+                fav_filter_btn, fav_expanded_drawer = _locate_fav_filter_button(page)
+                filter_found = fav_filter_btn is not None and fav_filter_btn.is_visible()
+                filter_trigger_id = (
+                    fav_filter_btn.get_attribute("id") if fav_filter_btn is not None else ""
                 )
-                filter_toggles_ok = (
-                    filter_initial == "false"
-                    and filter_after_on == "true"
-                    and filter_after_off == "false"
-                )
-                fav_announced = (
-                    len(ann_after_fav_on) > 0
-                    and len(ann_after_fav_off) > len(ann_after_filter_off)
-                )
-                filter_announced = (
-                    len(ann_after_filter_on) > len(ann_after_fav_on)
-                    and len(ann_after_filter_off) > len(ann_after_filter_on)
-                )
-                fav_check.update(
-                    {
-                        "favStates": [fav_initial, fav_after_on, fav_after_off],
-                        "filterStates": [filter_initial, filter_after_on, filter_after_off],
-                        "favTogglesOk": fav_toggles_ok,
-                        "filterTogglesOk": filter_toggles_ok,
-                        "favAnnounced": fav_announced,
-                        "filterAnnounced": filter_announced,
-                        "announcements": ann_after_fav_off,
-                    }
-                )
-                if not (fav_toggles_ok and filter_toggles_ok and fav_announced and filter_announced):
+                fav_check["favFilterBtnVisible"] = filter_found
+                fav_check["favFilterTriggerId"] = filter_trigger_id
+
+                if filter_found and fav_filter_btn is not None:
+                    ann_before_filter_count = len(
+                        page.evaluate("() => window.__srFavPoliteAnnouncements")
+                    )
+                    filter_initial = fav_filter_btn.get_attribute("aria-pressed")
+                    _scroll_center_if_needed(fav_filter_btn)
+                    fav_filter_btn.click()
+                    page.wait_for_timeout(200)
+                    filter_after_on = fav_filter_btn.get_attribute("aria-pressed")
+                    ann_after_filter_on = list(
+                        page.evaluate("() => window.__srFavPoliteAnnouncements")
+                    )
+
+                    _scroll_center_if_needed(fav_filter_btn)
+                    fav_filter_btn.click()
+                    page.wait_for_timeout(200)
+                    filter_after_off = fav_filter_btn.get_attribute("aria-pressed")
+                    ann_after_filter_off = list(
+                        page.evaluate("() => window.__srFavPoliteAnnouncements")
+                    )
+
+                    if fav_expanded_drawer:
+                        _set_filters_drawer_open(page, False)
+
+                    fav_toggles_ok = (
+                        fav_initial in ("true", "false")
+                        and fav_after_on in ("true", "false")
+                        and fav_after_on != fav_initial
+                        and fav_after_off == fav_initial
+                    )
+                    filter_toggles_ok = (
+                        filter_initial == "false"
+                        and filter_after_on == "true"
+                        and filter_after_off == "false"
+                    )
+                    fav_announced = (
+                        len(ann_after_fav_on) > 0
+                        and len(ann_after_fav_off) > len(ann_after_fav_on)
+                    )
+                    filter_announced = (
+                        len(ann_after_filter_on) > ann_before_filter_count
+                        and len(ann_after_filter_off) > len(ann_after_filter_on)
+                    )
+                    fav_check.update(
+                        {
+                            "favStates": [fav_initial, fav_after_on, fav_after_off],
+                            "filterStates": [filter_initial, filter_after_on, filter_after_off],
+                            "favTogglesOk": fav_toggles_ok,
+                            "filterTogglesOk": filter_toggles_ok,
+                            "favAnnounced": fav_announced,
+                            "filterAnnounced": filter_announced,
+                            "announcements": ann_after_filter_off,
+                        }
+                    )
+                    if not (
+                        fav_toggles_ok
+                        and filter_toggles_ok
+                        and fav_announced
+                        and filter_announced
+                    ):
+                        extra_issues.append(("sr:favourites-interaction", fav_check))
+                else:
+                    if fav_expanded_drawer:
+                        _set_filters_drawer_open(page, False)
                     extra_issues.append(("sr:favourites-interaction", fav_check))
             else:
                 extra_issues.append(("sr:favourites-interaction", fav_check))
 
             sr_checks["favouritesInteraction"] = fav_check
 
-            # 5f. Checklist interaction check: open "Eurostar Packing Checklist", toggle checkbox
-            #     + verify [aria-live="polite"] announcement, and add a new item via #add-checklist-input
+            # 5f. Checklist interaction check: open "Eurostar Packing Checklist" (clicking
+            #     `#back-to-list-btn` first if needed), toggle checkbox + verify `[aria-live="polite"]`
+            #     announcement, and add a new item via `#add-checklist-input`
+            _return_to_list_if_needed(page)
             _run_search(page, "")
             opened_checklist_doc = _open_doc(page, "Eurostar Packing Checklist")
             checklist_section = page.locator("#doc-checklist-section")
