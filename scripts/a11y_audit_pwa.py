@@ -3,23 +3,26 @@
 
 Serves `pwa/` on an ephemeral `127.0.0.1:0` static HTTP server (with proper MIME types
 for `.webmanifest`, `.js`, and `.mjs`) and validates:
-  - PWA basics: `manifest.webmanifest` (valid JSON, `display: standalone`, reachable icons)
-    and `sw.js` (`200 OK` with `CACHE_NAME`)
+  - PWA basics: `manifest.webmanifest` (valid JSON, `display: standalone`, valid
+    `share_target` with `action`/`method`/`params`, reachable icons) and `sw.js`
+    (`200 OK` with `CACHE_NAME = refvault-pwa-v4`)
   - axe-core WCAG 2.0 / 2.1 / 2.2 Level A, AA, and best-practice tags (`bypass_csp=True`)
   - Mobile (390x844, has_touch=True) and Desktop (1280x800) in Light & Dark modes
-  - Key PWA states: initial load (starter vault seeded in IndexedDB), active search,
-    Markdown reader, Markdown editor, open `#new-note-dialog`, and open `#settings-dialog`
-    (with expanded `<details>` OAuth setup guide)
+  - Key PWA states (8 states): initial load (starter vault seeded in IndexedDB), active
+    search, plain-text/Markdown reader, plain-text/Markdown editor, open
+    `#move-note-dialog`, open `#delete-doc-dialog`, open `#new-note-dialog`, and open
+    `#settings-dialog` (with expanded `<details>` OAuth setup guide)
   - Mobile touch target size (>=48x48px) and zero overlap between visible controls
     (respecting open `<dialog>` scoping)
-  - 320px reflow (WCAG 1.4.10) with zero horizontal overflow across all states
-  - Keyboard first-Tab skip link visibility + focus outline, and BOTH `<dialog>`s
-    (`#new-note-dialog` and `#settings-dialog`) focus-inside, Escape dismissal, and
-    focus return to their trigger buttons
+  - 320px reflow (WCAG 1.4.10) with zero horizontal overflow across all 8 states
+  - Keyboard first-Tab skip link visibility + focus outline, and ALL 4 `<dialog>`s
+    (`#new-note-dialog`, `#settings-dialog`, `#move-note-dialog`, `#delete-doc-dialog`)
+    focus-inside, Escape dismissal, and focus return to their trigger buttons
   - `prefers-reduced-motion: reduce` and `forced-colors: active` behavior
   - Screen-reader handoff: Playwright `aria_snapshot()`, CDP `Accessibility.getFullAXTree`
-    (named landmarks, h1, controls, and `modal: true` on open `<dialog>`s), and
-    `[aria-live]` `MutationObserver` announcements on search and document open
+    (named landmarks, h1, controls, and `modal: true` + named dialog role on all 4 open
+    `<dialog>`s), and `[aria-live]` `MutationObserver` announcements on search and
+    document open
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from playwright.sync_api import Locator, Page, sync_playwright
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PWA_DIR = REPO_ROOT / "pwa"
 AXE_JS_PATH = REPO_ROOT / "node_modules" / "axe-core" / "axe.min.js"
+EXPECTED_SW_CACHE_NAME = "refvault-pwa-v4"
 TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 
 
@@ -111,6 +115,26 @@ def _check_pwa_basics(base_url: str, extra_issues: list[tuple[str, object]]) -> 
                     all_icons_ok = False
                     icon_results.append({"src": src, "ok": False, "error": str(exc)})
 
+        share_target = manifest.get("share_target") if isinstance(manifest, dict) else None
+        share_target_params = (
+            share_target.get("params") if isinstance(share_target, dict) else None
+        )
+        share_target_action = (
+            share_target.get("action") if isinstance(share_target, dict) else None
+        )
+        share_target_method = (
+            share_target.get("method") if isinstance(share_target, dict) else None
+        )
+        share_target_ok = (
+            isinstance(share_target, dict)
+            and isinstance(share_target_action, str)
+            and bool(share_target_action.strip())
+            and isinstance(share_target_method, str)
+            and share_target_method.strip().upper() in ("GET", "POST")
+            and isinstance(share_target_params, dict)
+            and any(k in share_target_params for k in ("title", "text", "url", "files"))
+        )
+
         manifest_ok = (
             status == 200
             and ("manifest+json" in ctype.lower() or "json" in ctype.lower())
@@ -118,12 +142,21 @@ def _check_pwa_basics(base_url: str, extra_issues: list[tuple[str, object]]) -> 
             and bool(manifest.get("name"))
             and manifest.get("display") == "standalone"
             and all_icons_ok
+            and share_target_ok
         )
         report["manifest"] = {
             "status": status,
             "contentType": ctype,
             "name": manifest.get("name") if isinstance(manifest, dict) else None,
             "display": manifest.get("display") if isinstance(manifest, dict) else None,
+            "shareTarget": {
+                "action": share_target_action,
+                "method": share_target_method,
+                "paramKeys": sorted(share_target_params.keys())
+                if isinstance(share_target_params, dict)
+                else [],
+                "ok": share_target_ok,
+            },
             "icons": icon_results,
             "ok": manifest_ok,
         }
@@ -138,15 +171,17 @@ def _check_pwa_basics(base_url: str, extra_issues: list[tuple[str, object]]) -> 
         status, ctype, raw = _fetch_url(sw_url)
         sw_text = raw.decode("utf-8", errors="replace")
         cache_match = re.search(r"\bCACHE_NAME\s*=\s*['\"]([^'\"]+)['\"]", sw_text)
+        cache_name = cache_match.group(1) if cache_match else None
         sw_ok = (
             status == 200
             and "javascript" in ctype.lower()
-            and cache_match is not None
+            and cache_name == EXPECTED_SW_CACHE_NAME
         )
         report["serviceWorker"] = {
             "status": status,
             "contentType": ctype,
-            "cacheName": cache_match.group(1) if cache_match else None,
+            "cacheName": cache_name,
+            "expectedCacheName": EXPECTED_SW_CACHE_NAME,
             "ok": sw_ok,
         }
         if not sw_ok:
@@ -400,6 +435,28 @@ def _locate_settings_button(page: Page) -> Locator | None:
     return None
 
 
+def _locate_rename_move_button(page: Page) -> Locator | None:
+    for loc in (
+        page.locator("#rename-move-btn"),
+        page.get_by_role("button", name=re.compile(r"move\s*/\s*rename|rename\s*/\s*move", re.I)),
+        page.locator('button:has-text("Move / Rename")'),
+    ):
+        if loc.count() > 0 and loc.first.is_visible():
+            return loc.first
+    return None
+
+
+def _locate_delete_doc_button(page: Page) -> Locator | None:
+    for loc in (
+        page.locator("#delete-doc-btn"),
+        page.get_by_role("button", name=re.compile(r"^delete(\s+note|\s+doc|\s+document)?$", re.I)),
+        page.locator('button:has-text("Delete")'),
+    ):
+        if loc.count() > 0 and loc.first.is_visible():
+            return loc.first
+    return None
+
+
 def _open_dialog_via_trigger(
     page: Page,
     trigger: Locator | None,
@@ -458,7 +515,7 @@ def _audit_all_states(
     *,
     check_touch_targets: bool = False,
 ) -> None:
-    """Run axe-core (and optional mobile target/overlap checks) across all 6 key PWA states."""
+    """Run axe-core (and optional mobile target/overlap checks) across all 8 key PWA states."""
 
     def _maybe_check_targets(state_name: str) -> None:
         if not check_touch_targets:
@@ -478,14 +535,14 @@ def _audit_all_states(
     else:
         extra_issues.append((f"{prefix}:search-active", "Could not find search input"))
 
-    # State 3: Markdown reader view
+    # State 3: Plain-text / Markdown reader view
     if _open_doc(page, "Boiler Manual Notes"):
         run_axe(page, axe_source, f"{prefix}:markdown-reader", violations, incomplete)
         _maybe_check_targets("markdown-reader")
     else:
         extra_issues.append((f"{prefix}:markdown-reader", "Could not open 'Boiler Manual Notes'"))
 
-    # State 4: Markdown editor mode
+    # State 4: Plain-text / Markdown editor mode
     if _enter_edit_mode(page):
         run_axe(page, axe_source, f"{prefix}:markdown-editor", violations, incomplete)
         _maybe_check_targets("markdown-editor")
@@ -493,10 +550,26 @@ def _audit_all_states(
     else:
         extra_issues.append((f"{prefix}:markdown-editor", "Could not enter Markdown editor mode"))
 
-    # Clear active search filter before modal audits
+    # State 5: Open `#move-note-dialog` modal (close via Escape without renaming)
+    if _open_dialog_via_trigger(page, _locate_rename_move_button(page), "#move-note-dialog"):
+        run_axe(page, axe_source, f"{prefix}:move-note-dialog", violations, incomplete)
+        _maybe_check_targets("move-note-dialog")
+        _close_open_dialog(page)
+    else:
+        extra_issues.append((f"{prefix}:move-note-dialog", "Could not open '#move-note-dialog'"))
+
+    # State 6: Open `#delete-doc-dialog` modal (close via Escape without deleting)
+    if _open_dialog_via_trigger(page, _locate_delete_doc_button(page), "#delete-doc-dialog"):
+        run_axe(page, axe_source, f"{prefix}:delete-doc-dialog", violations, incomplete)
+        _maybe_check_targets("delete-doc-dialog")
+        _close_open_dialog(page)
+    else:
+        extra_issues.append((f"{prefix}:delete-doc-dialog", "Could not open '#delete-doc-dialog'"))
+
+    # Clear active search filter before global modal audits
     _run_search(page, "")
 
-    # State 5: Open `#new-note-dialog` modal
+    # State 7: Open `#new-note-dialog` modal
     if _open_dialog_via_trigger(page, _locate_new_note_button(page), "#new-note-dialog"):
         run_axe(page, axe_source, f"{prefix}:new-note-dialog", violations, incomplete)
         _maybe_check_targets("new-note-dialog")
@@ -504,7 +577,7 @@ def _audit_all_states(
     else:
         extra_issues.append((f"{prefix}:new-note-dialog", "Could not open '#new-note-dialog'"))
 
-    # State 6: Open `#settings-dialog` modal with expanded `<details>` OAuth setup guide
+    # State 8: Open `#settings-dialog` modal with expanded `<details>` OAuth setup guide
     if _open_dialog_via_trigger(page, _locate_settings_button(page), "#settings-dialog"):
         details_expanded = _expand_settings_oauth_details(page)
         if not details_expanded:
@@ -614,7 +687,7 @@ def main() -> None:
                     extra_issues,
                     check_touch_targets=True,
                 )
-                audited_states.append(f"mobile-{scheme} (6 states)")
+                audited_states.append(f"mobile-{scheme} (8 states)")
                 ctx.close()
 
             # 2. Desktop audit (1280x800) in LIGHT and DARK schemes + Keyboard / Focus checks
@@ -637,7 +710,7 @@ def main() -> None:
                     extra_issues,
                     check_touch_targets=False,
                 )
-                audited_states.append(f"desktop-{scheme} (6 states)")
+                audited_states.append(f"desktop-{scheme} (8 states)")
 
                 if scheme == "light":
                     # 2a. First Tab must focus a visible skip link with an explicit focus outline
@@ -671,7 +744,7 @@ def main() -> None:
                     ):
                         extra_issues.append(("keyboard:skip-link", first_focus))
 
-                    # 2b. Verify BOTH `#new-note-dialog` and `#settings-dialog` keyboard focus cycles
+                    # 2b. Verify ALL 4 `<dialog>` keyboard focus cycles (open -> focus inside -> Escape -> return)
                     new_note_report = _check_dialog_keyboard_cycle(
                         page,
                         _locate_new_note_button(page),
@@ -686,9 +759,39 @@ def main() -> None:
                         "settings-dialog-focus",
                         extra_issues,
                     )
+                    move_note_report: dict[str, object]
+                    delete_doc_report: dict[str, object]
+                    if _open_doc(page, "Boiler Manual Notes"):
+                        move_note_report = _check_dialog_keyboard_cycle(
+                            page,
+                            _locate_rename_move_button(page),
+                            "#move-note-dialog",
+                            "move-note-dialog-focus",
+                            extra_issues,
+                        )
+                        delete_doc_report = _check_dialog_keyboard_cycle(
+                            page,
+                            _locate_delete_doc_button(page),
+                            "#delete-doc-dialog",
+                            "delete-doc-dialog-focus",
+                            extra_issues,
+                        )
+                    else:
+                        move_note_report = {"dialog": "#move-note-dialog", "error": "Could not open note"}
+                        delete_doc_report = {"dialog": "#delete-doc-dialog", "error": "Could not open note"}
+                        extra_issues.append(
+                            ("keyboard:open-note-for-dialogs", "Could not open 'Boiler Manual Notes'")
+                        )
                     print(
                         "DIALOG_FOCUS_CHECK:",
-                        json.dumps({"newNote": new_note_report, "settings": settings_report}),
+                        json.dumps(
+                            {
+                                "newNote": new_note_report,
+                                "settings": settings_report,
+                                "moveNote": move_note_report,
+                                "deleteDoc": delete_doc_report,
+                            }
+                        ),
                     )
 
                 ctx.close()
@@ -715,6 +818,16 @@ def main() -> None:
             if _enter_edit_mode(page):
                 _check_reflow("markdown-editor")
                 _exit_edit_mode(page)
+            if _open_dialog_via_trigger(page, _locate_rename_move_button(page), "#move-note-dialog"):
+                _check_reflow("move-note-dialog")
+                _close_open_dialog(page)
+            else:
+                extra_issues.append(("reflow-320:move-note-dialog", "Could not open '#move-note-dialog'"))
+            if _open_dialog_via_trigger(page, _locate_delete_doc_button(page), "#delete-doc-dialog"):
+                _check_reflow("delete-doc-dialog")
+                _close_open_dialog(page)
+            else:
+                extra_issues.append(("reflow-320:delete-doc-dialog", "Could not open '#delete-doc-dialog'"))
             _run_search(page, "")
             if _open_dialog_via_trigger(page, _locate_new_note_button(page), "#new-note-dialog"):
                 _check_reflow("new-note-dialog")
@@ -908,12 +1021,14 @@ def main() -> None:
                     )
                 )
 
-            # 5d. Verify CDP AXTree role="dialog", accessible name, modal=true on BOTH dialogs
+            # 5d. Verify CDP AXTree role="dialog", accessible name, modal=true on ALL 4 dialogs
             def _check_dialog_ax(trigger: Locator | None, selector: str, key: str) -> None:
                 if _open_dialog_via_trigger(page, trigger, selector):
                     full_ax_modal = cdp.send("Accessibility.getFullAXTree")
                     dialog_nodes = [
-                        n for n in full_ax_modal.get("nodes", []) if _role(n) == "dialog"
+                        n
+                        for n in full_ax_modal.get("nodes", [])
+                        if _role(n) == "dialog" and not n.get("ignored")
                     ]
                     modal_true = any(
                         any(
@@ -942,6 +1057,8 @@ def main() -> None:
 
             _check_dialog_ax(_locate_new_note_button(page), "#new-note-dialog", "newNoteDialogAX")
             _check_dialog_ax(_locate_settings_button(page), "#settings-dialog", "settingsDialogAX")
+            _check_dialog_ax(_locate_rename_move_button(page), "#move-note-dialog", "moveNoteDialogAX")
+            _check_dialog_ax(_locate_delete_doc_button(page), "#delete-doc-dialog", "deleteDocDialogAX")
 
             print("SR_HANDOFF_SMOKE_TEST:", json.dumps(sr_checks, ensure_ascii=False))
             print("AUDITED_PROFILES:", json.dumps(audited_states))

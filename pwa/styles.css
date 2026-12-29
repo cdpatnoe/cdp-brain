@@ -33,6 +33,9 @@
   --link-light: #1d4ed8;
   --scrollbar-track-light: #eef2f7;
   --scrollbar-thumb-light: #64748b;
+  --danger-bg-light: #b91c1c;
+  --danger-hover-light: #991b1b;
+  --danger-text-light: #ffffff;
 
   /* Raw dark palette tokens (>=4.5:1 text, >=3:1 UI borders) */
   --bg-page-dark: #0b1120;
@@ -66,6 +69,9 @@
   --link-dark: #93c5fd;
   --scrollbar-track-dark: #111827;
   --scrollbar-thumb-dark: #94a3b8;
+  --danger-bg-dark: #f87171;
+  --danger-hover-dark: #fca5a5;
+  --danger-text-dark: #0b1120;
 
   /* Active semantic tokens (fallback defaults: light) */
   --bg-page: var(--bg-page-light);
@@ -99,6 +105,9 @@
   --link: var(--link-light);
   --scrollbar-track: var(--scrollbar-track-light);
   --scrollbar-thumb: var(--scrollbar-thumb-light);
+  --danger-bg: var(--danger-bg-light);
+  --danger-hover: var(--danger-hover-light);
+  --danger-text: var(--danger-text-light);
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -144,6 +153,9 @@
     --link: var(--link-dark);
     --scrollbar-track: var(--scrollbar-track-dark);
     --scrollbar-thumb: var(--scrollbar-thumb-dark);
+    --danger-bg: var(--danger-bg-dark);
+    --danger-hover: var(--danger-hover-dark);
+    --danger-text: var(--danger-text-dark);
   }
 }
 
@@ -181,6 +193,9 @@
     --link: light-dark(var(--link-light), var(--link-dark));
     --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
     --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+    --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
+    --danger-hover: light-dark(var(--danger-hover-light), var(--danger-hover-dark));
+    --danger-text: light-dark(var(--danger-text-light), var(--danger-text-dark));
   }
 }
 
@@ -222,6 +237,9 @@
   --link: var(--link-dark);
   --scrollbar-track: var(--scrollbar-track-dark);
   --scrollbar-thumb: var(--scrollbar-thumb-dark);
+  --danger-bg: var(--danger-bg-dark);
+  --danger-hover: var(--danger-hover-dark);
+  --danger-text: var(--danger-text-dark);
 }
 
 *,
@@ -425,6 +443,17 @@ body {
 
 .btn-secondary:hover {
   background-color: var(--bg-subtle);
+}
+
+.btn-danger {
+  background-color: var(--danger-bg);
+  color: var(--danger-text);
+  border-color: var(--danger-bg);
+}
+
+.btn-danger:hover {
+  background-color: var(--danger-hover);
+  border-color: var(--danger-hover);
 }
 
 .btn[aria-pressed="true"] {
@@ -957,8 +986,33 @@ textarea {
   overflow: auto;
 }
 
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
 .modal-dialog::backdrop {
   background-color: rgb(15 23 42 / 65%);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.delete-doc-summary {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.delete-drive-option {
+  padding: 0.625rem 0.75rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
 }
 
 .dialog-surface {
@@ -1179,6 +1233,7 @@ textarea {
   .modal-dialog,
   .meta-badge,
   .privacy-alert,
+  .delete-drive-option,
   .notion-preview-box,
   .inline-error,
   .inline-info,

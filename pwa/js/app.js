@@ -14,6 +14,8 @@ import {
   getDocument,
   putDocument,
   deleteDocument,
+  renameDocument,
+  putDeletion,
   getBlob,
   putBlob,
   deleteBlob,
@@ -28,6 +30,7 @@ import {
   connectGoogleDrive,
   disconnectGoogleDrive,
   syncWithGoogleDrive,
+  trashDriveFileNow,
 } from "./drive.js";
 import {
   applyNotionImportPlan,
@@ -35,10 +38,12 @@ import {
   readFolderEntries,
   readZipEntries,
 } from "./notionImport.js";
+import { exportVaultAsZip } from "./zipExport.js";
 
 const DEFAULT_FOLDERS = ["/", "Home", "Personal IDs", "Taxes", "Travel"];
 const IMAGE_FORMATS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]);
 const TEXT_FORMATS = new Set([".txt", ".md", ".markdown"]);
+const SHARE_INBOX_CACHE = "refvault-share-inbox-v1";
 
 const state = {
   docs: [],
@@ -77,6 +82,7 @@ const els = {
   docMeta: document.getElementById("doc-meta"),
   readerActions: document.getElementById("reader-actions"),
   editBtn: document.getElementById("edit-btn"),
+  renameMoveBtn: document.getElementById("rename-move-btn"),
   downloadNoteBtn: document.getElementById("download-note-btn"),
   deleteDocBtn: document.getElementById("delete-doc-btn"),
   readerEmpty: document.getElementById("reader-empty"),
@@ -111,6 +117,7 @@ const els = {
   newNoteForm: document.getElementById("new-note-form"),
   newNoteTitleInput: document.getElementById("new-note-title-input"),
   newNoteFolderSelect: document.getElementById("new-note-folder-select"),
+  newNoteNewFolderInput: document.getElementById("new-note-new-folder-input"),
   newNoteBodyInput: document.getElementById("new-note-body-input"),
   newNotePrivacyAlert: document.getElementById("new-note-privacy-alert"),
   newNotePrivacyList: document.getElementById("new-note-privacy-list"),
@@ -133,10 +140,12 @@ const els = {
   syncBlockedList: document.getElementById("sync-blocked-list"),
   connectDriveBtn: document.getElementById("connect-drive-btn"),
   settingsSyncBtn: document.getElementById("settings-sync-btn"),
+  forceSyncBtn: document.getElementById("force-sync-btn"),
   disconnectDriveBtn: document.getElementById("disconnect-drive-btn"),
   originDisplay: document.getElementById("origin-display"),
   pagesOriginNote: document.getElementById("pages-origin-note"),
   settingsImportFilesInput: document.getElementById("settings-import-files-input"),
+  exportZipBtn: document.getElementById("export-zip-btn"),
   exportBackupBtn: document.getElementById("export-backup-btn"),
   importBackupInput: document.getElementById("import-backup-input"),
   downloadIndexBtn: document.getElementById("download-index-btn"),
@@ -151,6 +160,27 @@ const els = {
   notionAllowSensitiveCheckbox: document.getElementById("notion-allow-sensitive-checkbox"),
   applyNotionImportBtn: document.getElementById("apply-notion-import-btn"),
   cancelNotionImportBtn: document.getElementById("cancel-notion-import-btn"),
+  // Move / Rename dialog
+  moveNoteDialog: document.getElementById("move-note-dialog"),
+  closeMoveNoteBtn: document.getElementById("close-move-note-btn"),
+  cancelMoveNoteBtn: document.getElementById("cancel-move-note-btn"),
+  moveNoteForm: document.getElementById("move-note-form"),
+  moveNoteCurrentPath: document.getElementById("move-note-current-path"),
+  moveNoteTitleInput: document.getElementById("move-note-title-input"),
+  moveNoteFolderSelect: document.getElementById("move-note-folder-select"),
+  moveNoteNewFolderInput: document.getElementById("move-note-new-folder-input"),
+  moveNoteError: document.getElementById("move-note-error"),
+  saveMoveNoteBtn: document.getElementById("save-move-note-btn"),
+  // Delete dialog
+  deleteDocDialog: document.getElementById("delete-doc-dialog"),
+  closeDeleteDocBtn: document.getElementById("close-delete-doc-btn"),
+  cancelDeleteDocBtn: document.getElementById("cancel-delete-doc-btn"),
+  deleteDocForm: document.getElementById("delete-doc-form"),
+  deleteDocSummary: document.getElementById("delete-doc-summary"),
+  deleteDriveTrashWrap: document.getElementById("delete-drive-trash-wrap"),
+  deleteDriveTrashCheckbox: document.getElementById("delete-drive-trash-checkbox"),
+  deleteDocError: document.getElementById("delete-doc-error"),
+  confirmDeleteDocBtn: document.getElementById("confirm-delete-doc-btn"),
 };
 
 // ---- Helpers ----
@@ -245,6 +275,44 @@ function buildUniqueRelPath(folder, filename, existingPaths) {
     counter += 1;
   }
   return candidate;
+}
+
+function normalizeCustomFolderPath(raw) {
+  const trimmed = String(raw || "")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\\/g, "/")
+    .trim();
+  if (!trimmed || trimmed === "/") {
+    return "";
+  }
+  const segments = trimmed
+    .replace(/^\/+|\/+$/g, "")
+    .split("/")
+    .map((seg) => seg.trim());
+  const clean = [];
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) {
+      throw new Error("Folder name cannot contain empty, hidden, or '..' segments.");
+    }
+    if (/[:*?"<>|]/.test(seg)) {
+      throw new Error('Folder name cannot contain : * ? " < > | characters.');
+    }
+    clean.push(seg);
+  }
+  return clean.join("/");
+}
+
+function rememberCustomFolder(folder) {
+  if (!folder || folder === "/") return;
+  const current = Array.isArray(state.settings?.customFolders)
+    ? state.settings.customFolders
+    : [];
+  const nextSet = new Set(current);
+  if (!DEFAULT_FOLDERS.includes(folder)) {
+    nextSet.add(folder);
+  }
+  const customFolders = Array.from(nextSet).sort((a, b) => a.localeCompare(b));
+  state.settings = saveSettings({ customFolders }) || { ...state.settings, customFolders };
 }
 
 function revokeActiveObjectUrls() {
@@ -358,8 +426,10 @@ function updateConnectionStatus() {
   // Sync Settings dialog Drive state
   els.connectDriveBtn.hidden = connected;
   els.settingsSyncBtn.hidden = !connected;
+  els.forceSyncBtn.hidden = !connected;
   els.disconnectDriveBtn.hidden = !connected;
   els.settingsSyncBtn.disabled = !online || state.isSyncing;
+  els.forceSyncBtn.disabled = !online || state.isSyncing;
 
   if (connected) {
     els.driveStatusText.textContent = online
@@ -398,6 +468,14 @@ function rebuildMetadataLists() {
   const folderSet = new Set(DEFAULT_FOLDERS);
   const tagSet = new Set();
 
+  if (Array.isArray(state.settings?.customFolders)) {
+    for (const customFolder of state.settings.customFolders) {
+      if (typeof customFolder === "string" && customFolder.trim()) {
+        folderSet.add(customFolder.trim());
+      }
+    }
+  }
+
   for (const doc of state.docs) {
     const folder = doc.folder || "/";
     folderSet.add(folder);
@@ -421,6 +499,21 @@ function rebuildMetadataLists() {
     `${total} offline ${total === 1 ? "document" : "documents"}${unsyncedSuffix} • Plain Text & PDF`;
 
   populateFilterSelects();
+}
+
+function populateFolderSelect(selectEl) {
+  if (!selectEl) return;
+  const prevValue = selectEl.value;
+  selectEl.textContent = "";
+  for (const folder of state.folders) {
+    const opt = document.createElement("option");
+    opt.value = folder;
+    opt.textContent = folder === "/" ? "Vault root (/)" : folder;
+    selectEl.appendChild(opt);
+  }
+  if (state.folders.includes(prevValue)) {
+    selectEl.value = prevValue;
+  }
 }
 
 function populateFilterSelects() {
@@ -459,18 +552,8 @@ function populateFilterSelects() {
     els.tagFilter.value = prevTag;
   }
 
-  // New Note dialog folder select
-  const prevDialogFolder = els.newNoteFolderSelect.value;
-  els.newNoteFolderSelect.textContent = "";
-  for (const folder of state.folders) {
-    const opt = document.createElement("option");
-    opt.value = folder;
-    opt.textContent = folder === "/" ? "Vault root (/)" : folder;
-    els.newNoteFolderSelect.appendChild(opt);
-  }
-  if (state.folders.includes(prevDialogFolder)) {
-    els.newNoteFolderSelect.value = prevDialogFolder;
-  }
+  populateFolderSelect(els.newNoteFolderSelect);
+  populateFolderSelect(els.moveNoteFolderSelect);
 }
 
 // ---- Document List Rendering ----
@@ -579,8 +662,11 @@ function exitEditMode() {
   els.docReadView.hidden = false;
   clearInlineError(els.editError);
   resetEditPrivacyBanner();
-  if (state.currentDoc && isEditableDoc(state.currentDoc)) {
-    els.editBtn.hidden = false;
+  if (state.currentDoc) {
+    els.renameMoveBtn.hidden = false;
+    if (isEditableDoc(state.currentDoc)) {
+      els.editBtn.hidden = false;
+    }
   }
 }
 
@@ -595,6 +681,7 @@ function enterEditMode() {
   els.docReadView.hidden = true;
   els.docEditView.hidden = false;
   els.editBtn.hidden = true;
+  els.renameMoveBtn.hidden = true;
   els.editTextarea.focus();
   announce(`Editing ${doc.title}`);
 }
@@ -682,6 +769,7 @@ async function renderDocumentView(doc) {
 
   const editable = isEditableDoc(doc);
   els.editBtn.hidden = !editable;
+  els.renameMoveBtn.hidden = false;
   els.downloadNoteBtn.hidden = !editable;
   if (editable) {
     const downloadExt = fmt === ".md" || fmt === ".markdown" ? fmt : ".txt";
@@ -856,22 +944,186 @@ function handleDownloadCurrentNote() {
   announce(`Downloaded ${filename}`);
 }
 
-async function handleDeleteCurrentDocument() {
+// ---- Dialog 3: Move / Rename Document ----
+
+function openMoveNoteDialog() {
   if (!state.currentDoc) return;
   const doc = state.currentDoc;
-  const confirmed = window.confirm(
-    `Remove "${doc.title || doc.relPath}" from your local offline vault?`
-  );
-  if (!confirmed) return;
+  state.lastDialogTrigger =
+    document.activeElement instanceof HTMLElement ? document.activeElement : els.renameMoveBtn;
+  clearInlineError(els.moveNoteError);
+  els.moveNoteForm.reset();
 
+  const currentFolder = doc.folder || "/";
+  if (!state.folders.includes(currentFolder)) {
+    state.folders = ["/", ...state.folders.filter((f) => f !== "/"), currentFolder];
+    populateFolderSelect(els.moveNoteFolderSelect);
+  }
+  els.moveNoteCurrentPath.textContent = `Current path: ${doc.relPath}`;
+  els.moveNoteTitleInput.value = getTitleFromRelPath(doc.relPath) || doc.title || "";
+  els.moveNoteFolderSelect.value = state.folders.includes(currentFolder) ? currentFolder : "/";
+  els.moveNoteNewFolderInput.value = "";
+
+  els.moveNoteDialog.showModal();
+  els.moveNoteTitleInput.focus();
+}
+
+function closeMoveNoteDialog() {
+  if (els.moveNoteDialog.open) {
+    els.moveNoteDialog.close();
+  }
+}
+
+async function handleMoveRenameSubmit(event) {
+  event.preventDefault();
+  if (!state.currentDoc) {
+    closeMoveNoteDialog();
+    return;
+  }
+  clearInlineError(els.moveNoteError);
+
+  const doc = state.currentDoc;
+  const rawTitle = els.moveNoteTitleInput.value.trim();
+  if (!rawTitle) {
+    showInlineError(els.moveNoteError, "Please enter a document title.");
+    els.moveNoteTitleInput.focus();
+    return;
+  }
+
+  let targetFolder = els.moveNoteFolderSelect.value || "/";
+  const rawNewFolder = els.moveNoteNewFolderInput.value.trim();
+  let createdCustomFolder = "";
+  if (rawNewFolder) {
+    try {
+      createdCustomFolder = normalizeCustomFolderPath(rawNewFolder);
+      if (createdCustomFolder) {
+        targetFolder = createdCustomFolder;
+      }
+    } catch (err) {
+      showInlineError(els.moveNoteError, err.message);
+      els.moveNoteNewFolderInput.focus();
+      return;
+    }
+  }
+
+  const origExt = normalizeFormat(doc) || ".txt";
+  const filename = sanitizeFilename(rawTitle, origExt);
+  const cleanFolder = !targetFolder || targetFolder === "/" ? "" : targetFolder.replace(/^\/+|\/+$/g, "");
+  const newRelPath = cleanFolder ? `${cleanFolder}/${filename}` : filename;
+
+  if (newRelPath === doc.relPath) {
+    if (createdCustomFolder) {
+      rememberCustomFolder(createdCustomFolder);
+      rebuildMetadataLists();
+    }
+    closeMoveNoteDialog();
+    announce(`No path changes made to ${doc.title || doc.relPath}`);
+    return;
+  }
+
+  els.saveMoveNoteBtn.disabled = true;
+  try {
+    if (createdCustomFolder) {
+      rememberCustomFolder(createdCustomFolder);
+    }
+    const movedDoc = await renameDocument(doc.relPath, newRelPath);
+    state.lastDialogTrigger = els.renameMoveBtn;
+    closeMoveNoteDialog();
+    await reloadVault({ announceResults: false });
+    const latestDoc = movedDoc || (await getDocument(newRelPath).catch(() => null));
+    if (latestDoc) {
+      await renderDocumentView(latestDoc);
+    }
+    const movedFolder = (latestDoc?.folder || targetFolder || "/") !== (doc.folder || "/");
+    if (movedFolder) {
+      announce(`Moved document to ${newRelPath}`);
+    } else {
+      announce(`Renamed document to ${latestDoc?.title || filename}`);
+    }
+  } catch (err) {
+    showInlineError(els.moveNoteError, err.message || "Could not move or rename document.");
+    announce(`Move or rename failed: ${err.message}`);
+    els.moveNoteTitleInput.focus();
+  } finally {
+    els.saveMoveNoteBtn.disabled = false;
+  }
+}
+
+// ---- Dialog 4: Accessible Delete Confirmation ----
+
+function openDeleteDocDialog() {
+  if (!state.currentDoc) return;
+  const doc = state.currentDoc;
+  state.lastDialogTrigger =
+    document.activeElement instanceof HTMLElement ? document.activeElement : els.deleteDocBtn;
+  clearInlineError(els.deleteDocError);
+
+  const label = doc.title || doc.relPath;
+  els.deleteDocSummary.textContent = `Remove "${label}" (${doc.relPath}) from your local offline vault?`;
+
+  const showDriveTrash = Boolean(doc.driveFileId || isDriveConnected());
+  els.deleteDriveTrashWrap.hidden = !showDriveTrash;
+  els.deleteDriveTrashCheckbox.checked = showDriveTrash;
+
+  els.deleteDocDialog.showModal();
+  els.cancelDeleteDocBtn.focus();
+}
+
+function closeDeleteDocDialog() {
+  if (els.deleteDocDialog.open) {
+    els.deleteDocDialog.close();
+  }
+}
+
+async function handleConfirmDeleteDocument(event) {
+  event.preventDefault();
+  if (!state.currentDoc) {
+    closeDeleteDocDialog();
+    return;
+  }
+  clearInlineError(els.deleteDocError);
+
+  const doc = state.currentDoc;
+  const label = doc.title || doc.relPath;
+  const wantsDriveTrash = !els.deleteDriveTrashWrap.hidden && els.deleteDriveTrashCheckbox.checked;
+
+  els.confirmDeleteDocBtn.disabled = true;
   try {
     await deleteDocument(doc.relPath);
     await deleteBlob(doc.relPath).catch(() => {});
+
+    let driveSuffix = "";
+    if (wantsDriveTrash && doc.driveFileId) {
+      let trashedNow = false;
+      if (isDriveConnected() && navigator.onLine !== false) {
+        try {
+          trashedNow = Boolean(await trashDriveFileNow(doc.driveFileId));
+        } catch {
+          trashedNow = false;
+        }
+      }
+      if (trashedNow) {
+        driveSuffix = " and moved to Google Drive Trash";
+      } else {
+        await putDeletion({
+          relPath: doc.relPath,
+          driveFileId: doc.driveFileId,
+        });
+        driveSuffix = " and queued for Google Drive Trash on next sync";
+      }
+    }
+
+    state.lastDialogTrigger = els.readerHeading;
+    closeDeleteDocDialog();
     clearReaderView();
     await reloadVault({ announceResults: false, autoSelectFirst: true });
-    announce(`Removed ${doc.title || doc.relPath}`);
+    els.readerHeading.focus();
+    announce(`Deleted ${label}${driveSuffix}`);
   } catch (err) {
+    showInlineError(els.deleteDocError, err.message || "Delete failed.");
     announce(`Delete failed: ${err.message}`);
+  } finally {
+    els.confirmDeleteDocBtn.disabled = false;
   }
 }
 
@@ -974,7 +1226,7 @@ function resetNewNotePrivacyBanner() {
   els.newNotePrivacyConfirm.checked = false;
 }
 
-function openNewNoteDialog() {
+function openNewNoteDialog({ prefillTitle = "", prefillBody = "" } = {}) {
   state.lastDialogTrigger =
     document.activeElement instanceof HTMLElement ? document.activeElement : els.newNoteBtn;
   clearInlineError(els.newNoteError);
@@ -987,6 +1239,14 @@ function openNewNoteDialog() {
   } else {
     els.newNoteFolderSelect.value = "/";
   }
+  els.newNoteNewFolderInput.value = "";
+
+  if (prefillTitle) {
+    els.newNoteTitleInput.value = prefillTitle;
+  }
+  if (prefillBody) {
+    els.newNoteBodyInput.value = prefillBody;
+  }
 
   els.newNoteDialog.showModal();
   els.newNoteTitleInput.focus();
@@ -996,6 +1256,18 @@ function closeNewNoteDialog() {
   if (els.newNoteDialog.open) {
     els.newNoteDialog.close();
   }
+}
+
+function resolveNewNoteTargetFolder() {
+  const rawNewFolder = els.newNoteNewFolderInput.value.trim();
+  if (rawNewFolder) {
+    const cleanCustom = normalizeCustomFolderPath(rawNewFolder);
+    if (cleanCustom) {
+      rememberCustomFolder(cleanCustom);
+      return cleanCustom;
+    }
+  }
+  return els.newNoteFolderSelect.value || "/";
 }
 
 async function handleCreateNote(event) {
@@ -1009,7 +1281,15 @@ async function handleCreateNote(event) {
     return;
   }
 
-  const folder = els.newNoteFolderSelect.value || "/";
+  let folder = "/";
+  try {
+    folder = resolveNewNoteTargetFolder();
+  } catch (err) {
+    showInlineError(els.newNoteError, err.message);
+    els.newNoteNewFolderInput.focus();
+    return;
+  }
+
   const bodyRaw = els.newNoteBodyInput.value || "";
   const filename = sanitizeFilename(title, ".txt");
 
@@ -1137,7 +1417,7 @@ async function handleConnectDrive() {
   }
 }
 
-async function handleSyncDrive() {
+async function handleSyncDrive({ forceFullSync = false } = {}) {
   if (state.isSyncing) return;
   if (!isDriveConnected()) {
     openSettingsDialog();
@@ -1155,13 +1435,14 @@ async function handleSyncDrive() {
 
   state.isSyncing = true;
   updateConnectionStatus();
-  announce("Syncing with Google Drive…");
+  announce(forceFullSync ? "Starting full re-sync with Google Drive…" : "Syncing with Google Drive…");
 
   try {
     const result = await syncWithGoogleDrive({
       folderName: state.settings.vaultFolderName || "Reference Vault",
       folderId: state.settings.vaultFolderId || "",
       syncIndexMd: state.settings.syncIndexMd !== false,
+      forceFullSync: Boolean(forceFullSync),
       onProgress: (msg) => {
         if (typeof msg === "string" && msg.trim()) {
           announce(msg);
@@ -1180,12 +1461,17 @@ async function handleSyncDrive() {
       const refreshed = await getDocument(state.selectedPath).catch(() => null);
       if (refreshed) {
         await renderDocumentView(refreshed);
+      } else {
+        clearReaderView();
+        runSearch({ announceResults: false, autoSelectFirst: true });
       }
     }
 
     const pulled = Number(result?.pulled || 0);
     const pushed = Number(result?.pushed || 0);
     const skipped = Number(result?.skipped || 0);
+    const trashed = Number(result?.trashed || 0);
+    const pruned = Number(result?.pruned || 0);
     const blocked = Array.isArray(result?.blockedSensitive) ? result.blockedSensitive : [];
 
     if (blocked.length > 0) {
@@ -1200,11 +1486,14 @@ async function handleSyncDrive() {
       els.syncBlockedAlert.hidden = false;
     }
 
-    const summaryMsg =
-      `Sync complete: ${pulled} pulled, ${pushed} pushed` +
-      (skipped > 0 ? `, ${skipped} unchanged` : "") +
-      (blocked.length > 0 ? `, ${blocked.length} held local by privacy check` : "") +
-      ".";
+    const parts = [`${pulled} pulled`, `${pushed} pushed`];
+    if (trashed > 0) parts.push(`${trashed} trashed`);
+    if (pruned > 0) parts.push(`${pruned} pruned`);
+    if (skipped > 0) parts.push(`${skipped} unchanged`);
+    if (blocked.length > 0) parts.push(`${blocked.length} held local by privacy check`);
+
+    const prefix = forceFullSync ? "Full re-sync complete" : "Sync complete";
+    const summaryMsg = `${prefix}: ${parts.join(", ")}.`;
     showInlineInfo(els.settingsFeedback, summaryMsg);
     announce(summaryMsg);
   } catch (err) {
@@ -1221,6 +1510,32 @@ function handleDisconnectDrive() {
   updateConnectionStatus();
   showInlineInfo(els.settingsFeedback, "Disconnected from Google Drive. Offline notes remain in this browser.");
   announce("Disconnected from Google Drive");
+}
+
+async function handleExportZip() {
+  clearInlineError(els.settingsError);
+  els.exportZipBtn.disabled = true;
+  announce("Building plain-files ZIP archive…");
+  try {
+    const res = await exportVaultAsZip({
+      getAllDocuments,
+      getBlob,
+      includeIndexMd: true,
+    });
+    const filename = res?.filename || `reference-vault-${todayIsoDate()}.zip`;
+    const fileCount = Number(res?.fileCount || 0);
+    const bytes = res?.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res?.bytes || []);
+    const zipBlob = new Blob([bytes], { type: "application/zip" });
+    triggerFileDownload(filename, zipBlob, "application/zip");
+    const noun = fileCount === 1 ? "file" : "files";
+    showInlineInfo(els.settingsFeedback, `Exported ${fileCount} plain ${noun} to ${filename}.`);
+    announce(`Exported ${fileCount} plain ${noun} to ${filename}`);
+  } catch (err) {
+    showInlineError(els.settingsError, err.message || "ZIP export failed.");
+    announce(`ZIP export failed: ${err.message}`);
+  } finally {
+    els.exportZipBtn.disabled = false;
+  }
 }
 
 async function handleExportBackup() {
@@ -1384,6 +1699,135 @@ async function handleApplyNotionImport() {
   }
 }
 
+// ---- Android Web Share Target & Quick-Capture ----
+
+function cleanShareQueryParams() {
+  try {
+    const url = new URL(window.location.href);
+    for (const key of ["shared", "share_title", "share_text", "share_url"]) {
+      url.searchParams.delete(key);
+    }
+    const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState(null, "", nextUrl);
+  } catch {
+    // Ignore history errors on restricted origins
+  }
+}
+
+function composeSharedNoteBody(text, url) {
+  const cleanText = String(text || "").trim();
+  const cleanUrl = String(url || "").trim();
+  if (cleanText && cleanUrl) {
+    return cleanText.includes(cleanUrl) ? cleanText : `${cleanText}\n\n${cleanUrl}`;
+  }
+  return cleanText || cleanUrl;
+}
+
+function deriveSharedTitle(title, text, url) {
+  const cleanTitle = String(title || "").trim();
+  if (cleanTitle) return cleanTitle;
+  const cleanUrl = String(url || "").trim();
+  if (cleanUrl) {
+    try {
+      const parsed = new URL(cleanUrl);
+      if (parsed.hostname) return `Saved from ${parsed.hostname}`;
+    } catch {
+      // Fall through to text-derived title
+    }
+  }
+  const firstLine = String(text || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (firstLine) {
+    return firstLine.length > 60 ? firstLine.slice(0, 60).trim() : firstLine;
+  }
+  return "Shared Note";
+}
+
+async function handleIncomingShare() {
+  const params = new URLSearchParams(window.location.search);
+  const isPostShare = params.get("shared") === "1";
+  const getTitle = (params.get("share_title") || "").trim();
+  const getText = (params.get("share_text") || "").trim();
+  const getUrl = (params.get("share_url") || "").trim();
+
+  if (isPostShare) {
+    cleanShareQueryParams();
+    if (!("caches" in window)) return;
+    try {
+      const inboxCache = await caches.open(SHARE_INBOX_CACHE);
+      const expectedMetaUrl = new URL("./__share_meta.json", window.location.href).href;
+      let metaResp = await inboxCache.match(expectedMetaUrl);
+      if (!metaResp) {
+        const keys = await inboxCache.keys();
+        const metaKey = keys.find((req) => {
+          try {
+            return new URL(req.url).pathname.endsWith("/__share_meta.json");
+          } catch {
+            return false;
+          }
+        });
+        if (metaKey) {
+          metaResp = await inboxCache.match(metaKey);
+        }
+      }
+
+      if (!metaResp) {
+        await caches.delete(SHARE_INBOX_CACHE).catch(() => {});
+        return;
+      }
+
+      const payload = await metaResp.json();
+      const sharedFiles = [];
+      if (Array.isArray(payload?.files)) {
+        for (const meta of payload.files) {
+          if (!meta?.cacheKey) continue;
+          const fileResp = await inboxCache.match(meta.cacheKey);
+          if (!fileResp) continue;
+          const blob = await fileResp.blob();
+          const fileObj = new File([blob], meta.name || "shared-file", {
+            type: meta.type || blob.type || "application/octet-stream",
+            lastModified: Number(meta.lastModified) || Date.now(),
+          });
+          sharedFiles.push(fileObj);
+        }
+      }
+
+      await caches.delete(SHARE_INBOX_CACHE).catch(() => {});
+
+      if (sharedFiles.length > 0) {
+        const imported = await importLocalFiles(sharedFiles, "/");
+        if (imported > 0) {
+          announce(`Imported ${imported} shared ${imported === 1 ? "file" : "files"} into vault`);
+        }
+        return;
+      }
+
+      if (payload?.title || payload?.text || payload?.url) {
+        openNewNoteDialog({
+          prefillTitle: deriveSharedTitle(payload.title, payload.text, payload.url),
+          prefillBody: composeSharedNoteBody(payload.text, payload.url),
+        });
+        announce("Loaded shared content into New Note dialog");
+      }
+    } catch (err) {
+      await caches.delete(SHARE_INBOX_CACHE).catch(() => {});
+      announce(`Could not process shared item: ${err.message}`);
+    }
+    return;
+  }
+
+  if (getTitle || getText || getUrl) {
+    cleanShareQueryParams();
+    openNewNoteDialog({
+      prefillTitle: deriveSharedTitle(getTitle, getText, getUrl),
+      prefillBody: composeSharedNoteBody(getText, getUrl),
+    });
+    announce("Loaded shared content into New Note dialog");
+  }
+}
+
 // ---- Service Worker Registration ----
 
 function registerServiceWorker() {
@@ -1397,6 +1841,16 @@ function registerServiceWorker() {
 
 // ---- Event Wiring ----
 
+function isPointerOutsideDialog(event, dialogEl) {
+  const rect = dialogEl.getBoundingClientRect();
+  return (
+    event.clientX < rect.left ||
+    event.clientX > rect.right ||
+    event.clientY < rect.top ||
+    event.clientY > rect.bottom
+  );
+}
+
 function bindDialogHandlers(dialogEl, closeButtons, fallbackTrigger) {
   for (const btn of closeButtons) {
     btn.addEventListener("click", () => {
@@ -1404,11 +1858,19 @@ function bindDialogHandlers(dialogEl, closeButtons, fallbackTrigger) {
     });
   }
 
-  dialogEl.addEventListener("click", (event) => {
-    if (event.target === dialogEl && dialogEl.open) {
-      dialogEl.close();
-    }
-  });
+  // Progressive fallback for browsers without native <dialog closedby="any">
+  if (typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype)) {
+    let pressedOutside = false;
+    dialogEl.addEventListener("pointerdown", (event) => {
+      pressedOutside = dialogEl.open && isPointerOutsideDialog(event, dialogEl);
+    });
+    dialogEl.addEventListener("pointerup", (event) => {
+      if (pressedOutside && dialogEl.open && isPointerOutsideDialog(event, dialogEl)) {
+        dialogEl.close();
+      }
+      pressedOutside = false;
+    });
+  }
 
   dialogEl.addEventListener("close", () => {
     const target = state.lastDialogTrigger || fallbackTrigger;
@@ -1421,9 +1883,9 @@ function bindDialogHandlers(dialogEl, closeButtons, fallbackTrigger) {
 
 function bindEvents() {
   els.themeToggleBtn.addEventListener("click", toggleTheme);
-  els.newNoteBtn.addEventListener("click", openNewNoteDialog);
+  els.newNoteBtn.addEventListener("click", () => openNewNoteDialog());
   els.settingsBtn.addEventListener("click", openSettingsDialog);
-  els.syncBtn.addEventListener("click", handleSyncDrive);
+  els.syncBtn.addEventListener("click", () => handleSyncDrive({ forceFullSync: false }));
 
   window.addEventListener("online", () => {
     updateConnectionStatus();
@@ -1466,8 +1928,9 @@ function bindEvents() {
 
   // Reader & editor actions
   els.editBtn.addEventListener("click", enterEditMode);
+  els.renameMoveBtn.addEventListener("click", openMoveNoteDialog);
   els.downloadNoteBtn.addEventListener("click", handleDownloadCurrentNote);
-  els.deleteDocBtn.addEventListener("click", handleDeleteCurrentDocument);
+  els.deleteDocBtn.addEventListener("click", openDeleteDocDialog);
   els.cancelEditBtn.addEventListener("click", () => {
     exitEditMode();
     if (state.currentDoc) {
@@ -1498,7 +1961,16 @@ function bindEvents() {
   els.dialogFileInput.addEventListener("change", async () => {
     const files = els.dialogFileInput.files;
     if (!files || files.length === 0) return;
-    const folder = els.newNoteFolderSelect.value || "/";
+    clearInlineError(els.newNoteError);
+    let folder = "/";
+    try {
+      folder = resolveNewNoteTargetFolder();
+    } catch (err) {
+      showInlineError(els.newNoteError, err.message);
+      els.newNoteNewFolderInput.focus();
+      els.dialogFileInput.value = "";
+      return;
+    }
     try {
       await importLocalFiles(files, folder);
       closeNewNoteDialog();
@@ -1509,12 +1981,30 @@ function bindEvents() {
     }
   });
 
+  // Move / Rename dialog
+  bindDialogHandlers(
+    els.moveNoteDialog,
+    [els.closeMoveNoteBtn, els.cancelMoveNoteBtn],
+    els.renameMoveBtn
+  );
+  els.moveNoteForm.addEventListener("submit", handleMoveRenameSubmit);
+
+  // Delete Confirmation dialog
+  bindDialogHandlers(
+    els.deleteDocDialog,
+    [els.closeDeleteDocBtn, els.cancelDeleteDocBtn],
+    els.deleteDocBtn
+  );
+  els.deleteDocForm.addEventListener("submit", handleConfirmDeleteDocument);
+
   // Settings dialog
   bindDialogHandlers(els.settingsDialog, [els.closeSettingsBtn], els.settingsBtn);
   els.settingsForm.addEventListener("submit", handleSaveSettings);
   els.connectDriveBtn.addEventListener("click", handleConnectDrive);
-  els.settingsSyncBtn.addEventListener("click", handleSyncDrive);
+  els.settingsSyncBtn.addEventListener("click", () => handleSyncDrive({ forceFullSync: false }));
+  els.forceSyncBtn.addEventListener("click", () => handleSyncDrive({ forceFullSync: true }));
   els.disconnectDriveBtn.addEventListener("click", handleDisconnectDrive);
+  els.exportZipBtn.addEventListener("click", handleExportZip);
   els.exportBackupBtn.addEventListener("click", handleExportBackup);
   els.downloadIndexBtn.addEventListener("click", handleDownloadIndex);
 
@@ -1593,6 +2083,7 @@ async function init() {
   try {
     await seedStarterVaultIfEmpty();
     await reloadVault({ announceResults: true, autoSelectFirst: true });
+    await handleIncomingShare();
   } catch (err) {
     announce(`Could not load offline vault: ${err.message}`);
   }

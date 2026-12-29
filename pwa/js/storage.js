@@ -12,9 +12,10 @@
 import { getTitleFromRelPath, parsePlainNote } from './notes.js';
 
 const DB_NAME = 'RefVaultDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_DOCUMENTS = 'documents';
 const STORE_BLOBS = 'blobs';
+const STORE_DELETIONS = 'deletions';
 const SETTINGS_KEY = 'refvault_pwa_settings_v1';
 
 const DEFAULT_SETTINGS = Object.freeze({
@@ -24,6 +25,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   theme: 'system',
   lastSyncAt: '',
   syncIndexMd: true,
+  customFolders: Object.freeze([]),
 });
 
 const ALLOWED_THEMES = new Set(['system', 'light', 'dark']);
@@ -31,6 +33,7 @@ const ALLOWED_THEMES = new Set(['system', 'light', 'dark']);
 // In-memory fallbacks used only in non-browser environments (e.g. Node tests).
 const memoryDocs = new Map();
 const memoryBlobs = new Map();
+const memoryDeletions = new Map();
 let memorySettingsJson = null;
 let cachedDbPromise = null;
 
@@ -118,7 +121,7 @@ function transactionDone(tx) {
 }
 
 /**
- * Open (or upgrade) the `RefVaultDB` IndexedDB database (version 1).
+ * Open (or upgrade) the `RefVaultDB` IndexedDB database (version 2).
  * Returns `null` when running in an environment without `indexedDB`.
  *
  * @returns {Promise<IDBDatabase | null>}
@@ -140,6 +143,9 @@ export function openVaultDB() {
       }
       if (!db.objectStoreNames.contains(STORE_BLOBS)) {
         db.createObjectStore(STORE_BLOBS, { keyPath: 'relPath' });
+      }
+      if (!db.objectStoreNames.contains(STORE_DELETIONS)) {
+        db.createObjectStore(STORE_DELETIONS, { keyPath: 'relPath' });
       }
     };
     req.onsuccess = () => {
@@ -295,6 +301,161 @@ export async function deleteBlob(relPath) {
   await transactionDone(tx);
 }
 
+/**
+ * Record a deletion tombstone so the next Google Drive sync moves the remote
+ * file into Google Drive Trash.
+ *
+ * @param {{ relPath: string, driveFileId?: string, deletedAt?: string }} entry
+ * @returns {Promise<{ relPath: string, driveFileId: string, deletedAt: string }>}
+ */
+export async function putDeletion({
+  relPath,
+  driveFileId = '',
+  deletedAt = new Date().toISOString(),
+} = {}) {
+  const validPath = validateRelPath(relPath);
+  const record = {
+    relPath: validPath,
+    driveFileId: driveFileId ? String(driveFileId).trim() : '',
+    deletedAt:
+      typeof deletedAt === 'string' && deletedAt.trim()
+        ? deletedAt.trim()
+        : new Date().toISOString(),
+  };
+
+  const db = await openVaultDB();
+  if (!db) {
+    memoryDeletions.set(validPath, { ...record });
+    return record;
+  }
+  const tx = db.transaction(STORE_DELETIONS, 'readwrite');
+  tx.objectStore(STORE_DELETIONS).put(record);
+  await transactionDone(tx);
+  return record;
+}
+
+/**
+ * Retrieve all pending deletion tombstones.
+ *
+ * @returns {Promise<Array<{ relPath: string, driveFileId: string, deletedAt: string }>>}
+ */
+export async function getAllDeletions() {
+  const db = await openVaultDB();
+  if (!db) {
+    return Array.from(memoryDeletions.values()).map((r) => ({ ...r }));
+  }
+  const tx = db.transaction(STORE_DELETIONS, 'readonly');
+  const rows = await requestToPromise(tx.objectStore(STORE_DELETIONS).getAll());
+  return Array.isArray(rows) ? rows : [];
+}
+
+/**
+ * Remove a processed deletion tombstone by `relPath`.
+ *
+ * @param {string} relPath
+ * @returns {Promise<void>}
+ */
+export async function deleteDeletion(relPath) {
+  if (typeof relPath !== 'string' || !relPath) return;
+  const db = await openVaultDB();
+  if (!db) {
+    memoryDeletions.delete(relPath);
+    return;
+  }
+  const tx = db.transaction(STORE_DELETIONS, 'readwrite');
+  tx.objectStore(STORE_DELETIONS).delete(relPath);
+  await transactionDone(tx);
+}
+
+/**
+ * Rename and/or move a document (and any matching binary blob) to `newRelPath`.
+ *
+ * Validates `newRelPath`, rejects collisions with existing documents, marks the
+ * moved record `dirty: true` while preserving its `driveFileId` so Google Drive
+ * moves/renames in place, and clears any stale tombstone for `newRelPath`.
+ *
+ * @param {string} oldRelPath
+ * @param {string} newRelPath
+ * @returns {Promise<object>}
+ */
+export async function renameDocument(oldRelPath, newRelPath) {
+  const validOldPath = validateRelPath(oldRelPath);
+  const validNewPath = validateRelPath(newRelPath);
+
+  const existing = await getDocument(validOldPath);
+  if (!existing) {
+    throw new Error(`Document not found: ${validOldPath}`);
+  }
+
+  if (validNewPath !== validOldPath) {
+    const allDocs = await getAllDocuments();
+    const targetLower = validNewPath.toLowerCase();
+    const collision = allDocs.find(
+      (doc) =>
+        doc.relPath !== validOldPath &&
+        (doc.relPath === validNewPath || doc.relPath.toLowerCase() === targetLower)
+    );
+    if (collision) {
+      throw new Error(`A document already exists at "${validNewPath}".`);
+    }
+  }
+
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const updatedDoc = normalizeDocRecord({
+    ...existing,
+    relPath: validNewPath,
+    folder: deriveFolderFromRelPath(validNewPath),
+    title: getTitleFromRelPath(validNewPath),
+    mtimeMs: now,
+    updated: today,
+    dirty: true,
+  });
+
+  const db = await openVaultDB();
+  if (!db) {
+    if (validNewPath !== validOldPath) {
+      memoryDocs.delete(validOldPath);
+      if (memoryBlobs.has(validOldPath)) {
+        const blob = memoryBlobs.get(validOldPath);
+        memoryBlobs.delete(validOldPath);
+        memoryBlobs.set(validNewPath, blob);
+      }
+    }
+    memoryDocs.set(validNewPath, { ...updatedDoc, tags: [...updatedDoc.tags] });
+    memoryDeletions.delete(validNewPath);
+    return updatedDoc;
+  }
+
+  let existingBlobRecord = null;
+  if (validNewPath !== validOldPath) {
+    const readTx = db.transaction(STORE_BLOBS, 'readonly');
+    existingBlobRecord = await requestToPromise(readTx.objectStore(STORE_BLOBS).get(validOldPath));
+  }
+
+  const tx = db.transaction([STORE_DOCUMENTS, STORE_BLOBS, STORE_DELETIONS], 'readwrite');
+  const docStore = tx.objectStore(STORE_DOCUMENTS);
+  const blobStore = tx.objectStore(STORE_BLOBS);
+  const delStore = tx.objectStore(STORE_DELETIONS);
+
+  if (validNewPath !== validOldPath) {
+    docStore.delete(validOldPath);
+    if (existingBlobRecord) {
+      blobStore.put({
+        ...existingBlobRecord,
+        relPath: validNewPath,
+        updatedAt: now,
+      });
+      blobStore.delete(validOldPath);
+    }
+  }
+  docStore.put(updatedDoc);
+  delStore.delete(validNewPath);
+  await transactionDone(tx);
+
+  return updatedDoc;
+}
+
 function buildStarterNotes() {
   return [
     {
@@ -398,6 +559,31 @@ export async function seedStarterVaultIfEmpty() {
   return true;
 }
 
+function sanitizeCustomFolders(rawFolders) {
+  if (!Array.isArray(rawFolders)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of rawFolders) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .trim();
+    if (!cleaned || /[\x00-\x1f\x7f]/.test(cleaned)) continue;
+    const segments = cleaned.split('/').map((s) => s.trim());
+    if (segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))) {
+      continue;
+    }
+    const normalized = segments.join('/');
+    const key = normalized.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
 function sanitizeSettings(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const theme = ALLOWED_THEMES.has(source.theme) ? source.theme : DEFAULT_SETTINGS.theme;
@@ -418,13 +604,14 @@ function sanitizeSettings(raw) {
       typeof source.syncIndexMd === 'boolean'
         ? source.syncIndexMd
         : DEFAULT_SETTINGS.syncIndexMd,
+    customFolders: sanitizeCustomFolders(source.customFolders),
   };
 }
 
 /**
  * Load non-secret PWA preferences from `localStorage`.
  *
- * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, theme: string, lastSyncAt: string, syncIndexMd: boolean }}
+ * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, theme: string, lastSyncAt: string, syncIndexMd: boolean, customFolders: string[] }}
  */
 export function loadSettings() {
   let rawJson = null;
@@ -439,13 +626,13 @@ export function loadSettings() {
   }
 
   if (!rawJson) {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, customFolders: [] };
   }
 
   try {
     return sanitizeSettings(JSON.parse(rawJson));
   } catch {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, customFolders: [] };
   }
 }
 
@@ -454,7 +641,7 @@ export function loadSettings() {
  * Any secret/token keys passed in `partial` are explicitly discarded.
  *
  * @param {object} partial
- * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, theme: string, lastSyncAt: string, syncIndexMd: boolean }}
+ * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, theme: string, lastSyncAt: string, syncIndexMd: boolean, customFolders: string[] }}
  */
 export function saveSettings(partial = {}) {
   const current = loadSettings();
@@ -610,5 +797,6 @@ export async function importVaultBackup(jsonString) {
 export function _resetInMemoryStorageForTests() {
   memoryDocs.clear();
   memoryBlobs.clear();
+  memoryDeletions.clear();
   memorySettingsJson = null;
 }

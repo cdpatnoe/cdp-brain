@@ -15,15 +15,19 @@ import { extractPdfTextFromBuffer } from '../js/pdfText.js';
 import {
   _resetInMemoryStorageForTests,
   deleteBlob,
+  deleteDeletion,
   deleteDocument,
   exportVaultBackup,
+  getAllDeletions,
   getAllDocuments,
   getBlob,
   getDocument,
   importVaultBackup,
   loadSettings,
   putBlob,
+  putDeletion,
   putDocument,
+  renameDocument,
   saveSettings,
   seedStarterVaultIfEmpty,
 } from '../js/storage.js';
@@ -33,6 +37,7 @@ import {
   getDriveAuthState,
   isDriveConnected,
   syncWithGoogleDrive,
+  trashDriveFileNow,
 } from '../js/drive.js';
 import {
   applyNotionImportPlan,
@@ -42,6 +47,7 @@ import {
   readZipEntries,
   stripNotionUuid,
 } from '../js/notionImport.js';
+import { buildZipArchive, computeCrc32, exportVaultAsZip } from '../js/zipExport.js';
 
 // ---------------------------------------------------------------------------
 // Helper: Build minimal valid PDF buffers (uncompressed & FlateDecode)
@@ -1048,4 +1054,523 @@ test('readZipEntries unwraps nested Notion .zip, merges CSV tags, extracts PDFs,
   assert.equal(res2.skippedSensitive, 0);
   assert.ok(await getDocument('Taxes/Private NI.txt'));
 });
+
+// ---------------------------------------------------------------------------
+// 8. Pure-JS ZIP Archive Builder & Vault ZIP Export (v0.6.0)
+// ---------------------------------------------------------------------------
+
+test('buildZipArchive & exportVaultAsZip compute accurate CRC-32, set UTF-8 flag, and round-trip via readZipEntries', async () => {
+  _resetInMemoryStorageForTests();
+
+  // Verify standard IEEE 802.3 CRC-32 vector ("123456789" -> 0xcbf43926)
+  assert.equal(computeCrc32(new TextEncoder().encode('123456789')), 0xcbf43926);
+  assert.equal(computeCrc32(new Uint8Array(0)), 0x00000000);
+
+  // Direct buildZipArchive check: verify UTF-8 flag bit 11 (0x0800) & STORE method 0
+  const rawZip = buildZipArchive([
+    { path: 'Travel/Café Itinerary.txt', data: 'Eurostar — café & croissants 🚆' },
+    { path: 'Empty.txt', data: new Uint8Array(0) },
+  ]);
+  const rawView = new DataView(rawZip.buffer, rawZip.byteOffset, rawZip.byteLength);
+  assert.equal(rawView.getUint32(0, true), 0x04034b50); // Local File Header signature
+  assert.equal(rawView.getUint16(6, true) & 0x0800, 0x0800); // UTF-8 bit 11
+  assert.equal(rawView.getUint16(8, true), 0); // STORE method 0
+
+  const parsedRaw = await readZipEntries(rawZip);
+  assert.equal(parsedRaw.length, 2);
+  const cafeEntry = parsedRaw.find((e) => e.path === 'Travel/Café Itinerary.txt');
+  assert.ok(cafeEntry);
+  assert.equal(new TextDecoder().decode(cafeEntry.bytes), 'Eurostar — café & croissants 🚆');
+
+  // Full vault export via exportVaultAsZip: UTF-8 .txt notes + binary PDF + missing blob skipped + _index.md
+  await putDocument(
+    parsePlainNote(
+      'README.txt',
+      'Root guide with UTF-8 café notes.\n#guide\n',
+      Date.parse('2026-12-29T10:00:00.000Z'),
+      { source: 'local' }
+    )
+  );
+  await putDocument(
+    parsePlainNote(
+      'Home/Boiler — Café.txt',
+      'Keep pressure at 1.5 bar.\n#home #boiler\n',
+      Date.parse('2026-12-29T10:05:00.000Z'),
+      { source: 'local' }
+    )
+  );
+
+  const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x00, 0xff]);
+  await putDocument({
+    relPath: 'Home/Warranty.pdf',
+    folder: 'Home',
+    title: 'Warranty',
+    tags: ['home'],
+    format: '.pdf',
+    updated: '2026-12-29',
+    summary: 'Boiler warranty',
+    body: '',
+    pdfText: 'Valid until 2030',
+    size: pdfBytes.byteLength,
+    source: 'local',
+  });
+  await putBlob('Home/Warranty.pdf', new Blob([pdfBytes], { type: 'application/pdf' }));
+
+  // Attachment whose blob is missing should be skipped gracefully
+  await putDocument({
+    relPath: 'Home/MissingPhoto.png',
+    folder: 'Home',
+    title: 'MissingPhoto',
+    tags: [],
+    format: '.png',
+    updated: '2026-12-29',
+    summary: 'Image attachment',
+    body: '',
+    pdfText: '',
+    size: 128,
+    source: 'local',
+  });
+
+  const exported = await exportVaultAsZip({
+    getAllDocuments,
+    getBlob,
+    includeIndexMd: true,
+  });
+  assert.equal(exported.fileCount, 4); // README.txt, Home/Boiler — Café.txt, Home/Warranty.pdf, _index.md
+  assert.match(exported.filename, /^reference-vault-\d{4}-\d{2}-\d{2}\.zip$/);
+
+  const entries = await readZipEntries(exported.bytes);
+  const byPath = new Map(entries.map((e) => [e.path, e.bytes]));
+
+  assert.equal(entries.length, 4);
+  assert.equal(
+    new TextDecoder().decode(byPath.get('Home/Boiler — Café.txt')),
+    'Keep pressure at 1.5 bar.\n#home #boiler\n'
+  );
+  assert.deepEqual(Array.from(byPath.get('Home/Warranty.pdf')), Array.from(pdfBytes));
+
+  const indexText = new TextDecoder().decode(byPath.get('_index.md'));
+  assert.ok(indexText.includes('| Title | Folder | Tags | Format | Updated | Summary |'));
+  assert.ok(indexText.includes('Boiler — Café'));
+  assert.ok(indexText.includes('Warranty'));
+
+  // includeIndexMd: false omits _index.md
+  const exportedNoIndex = await exportVaultAsZip({
+    getAllDocuments,
+    getBlob,
+    includeIndexMd: false,
+  });
+  assert.equal(exportedNoIndex.fileCount, 3);
+  const entriesNoIndex = await readZipEntries(exportedNoIndex.bytes);
+  assert.equal(entriesNoIndex.some((e) => e.path === '_index.md'), false);
+});
+
+// ---------------------------------------------------------------------------
+// 9. Storage v2: renameDocument, deletion tombstones, and customFolders
+// ---------------------------------------------------------------------------
+
+test('storage v2 supports renameDocument (doc + blob + stale tombstone clear), deletions CRUD, and customFolders settings', async () => {
+  _resetInMemoryStorageForTests();
+
+  // customFolders settings sanitization
+  assert.deepEqual(loadSettings().customFolders, []);
+  const s = saveSettings({
+    customFolders: ['  Work/2026  ', 'work/2026', '../bad', '.hidden', 'Home', '/Travel/'],
+  });
+  assert.deepEqual(s.customFolders, ['Work/2026', 'Home', 'Travel']);
+  assert.deepEqual(loadSettings().customFolders, ['Work/2026', 'Home', 'Travel']);
+
+  // Deletions tombstone CRUD
+  const tombstone = await putDeletion({
+    relPath: 'Travel/New Boiler.pdf',
+    driveFileId: 'old-trashed-id',
+  });
+  assert.equal(tombstone.relPath, 'Travel/New Boiler.pdf');
+  assert.equal(tombstone.driveFileId, 'old-trashed-id');
+  assert.equal((await getAllDeletions()).length, 1);
+
+  // Seed a Drive-backed PDF with a binary blob + another doc to test collisions
+  const originalBytes = new Uint8Array([9, 8, 7, 6, 5]);
+  await putDocument({
+    relPath: 'Home/Old Boiler.pdf',
+    folder: 'Home',
+    title: 'Old Boiler',
+    tags: ['home', 'boiler'],
+    format: '.pdf',
+    updated: '2026-01-01',
+    summary: 'Boiler manual',
+    body: '',
+    pdfText: 'Pressure 1.5 bar',
+    size: originalBytes.byteLength,
+    mtimeMs: 1000,
+    driveFileId: 'drive-pdf-42',
+    driveModifiedTime: '2026-01-01T00:00:00.000Z',
+    dirty: false,
+    source: 'drive',
+  });
+  await putBlob('Home/Old Boiler.pdf', new Blob([originalBytes], { type: 'application/pdf' }));
+
+  await putDocument(
+    parsePlainNote('Home/Existing.txt', 'Already here\n', Date.now(), { source: 'local' })
+  );
+
+  // Collision must reject
+  await assert.rejects(
+    () => renameDocument('Home/Old Boiler.pdf', 'Home/Existing.txt'),
+    /already exists/i
+  );
+
+  // Path traversal / hidden segment must reject
+  await assert.rejects(
+    () => renameDocument('Home/Old Boiler.pdf', '../Escape.pdf'),
+    /Forbidden|Invalid/i
+  );
+  await assert.rejects(
+    () => renameDocument('Home/Old Boiler.pdf', 'Home/.secret.pdf'),
+    /Forbidden|Invalid/i
+  );
+
+  // Valid move + rename: moves doc + blob, preserves Drive metadata, marks dirty, clears stale tombstone
+  const renamed = await renameDocument('Home/Old Boiler.pdf', 'Travel/New Boiler.pdf');
+  assert.equal(renamed.relPath, 'Travel/New Boiler.pdf');
+  assert.equal(renamed.folder, 'Travel');
+  assert.equal(renamed.title, 'New Boiler');
+  assert.equal(renamed.dirty, true);
+  assert.equal(renamed.driveFileId, 'drive-pdf-42');
+  assert.equal(renamed.driveModifiedTime, '2026-01-01T00:00:00.000Z');
+  assert.equal(renamed.pdfText, 'Pressure 1.5 bar');
+  assert.deepEqual(renamed.tags, ['home', 'boiler']);
+  assert.equal(renamed.format, '.pdf');
+  assert.equal(renamed.source, 'drive');
+
+  assert.equal(await getDocument('Home/Old Boiler.pdf'), null);
+  assert.equal(await getBlob('Home/Old Boiler.pdf'), null);
+  const movedBlob = await getBlob('Travel/New Boiler.pdf');
+  assert.ok(movedBlob instanceof Blob);
+  assert.deepEqual(Array.from(new Uint8Array(await movedBlob.arrayBuffer())), [9, 8, 7, 6, 5]);
+
+  // Stale tombstone at destination path was cleared automatically
+  assert.deepEqual(await getAllDeletions(), []);
+
+  // Same-path rename succeeds cleanly without collision error
+  const samePath = await renameDocument('Travel/New Boiler.pdf', 'Travel/New Boiler.pdf');
+  assert.equal(samePath.relPath, 'Travel/New Boiler.pdf');
+
+  // deleteDeletion works directly
+  await putDeletion({ relPath: 'Home/Existing.txt', driveFileId: 'id-99' });
+  assert.equal((await getAllDeletions()).length, 1);
+  await deleteDeletion('Home/Existing.txt');
+  assert.equal((await getAllDeletions()).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 10. Drive Sync v0.6.0: Trash tombstones, Rename/Move in place, Force Full Sync
+// ---------------------------------------------------------------------------
+
+test('syncWithGoogleDrive handles queued deletions (trash), in-place rename/move, and forceFullSync prune', async () => {
+  _resetInMemoryStorageForTests();
+  await disconnectGoogleDrive();
+
+  // trashDriveFileNow returns false when disconnected or missing fileId
+  assert.equal(await trashDriveFileNow(''), false);
+  assert.equal(await trashDriveFileNow('file-1'), false);
+
+  const readmeBody = 'Root readme.\n#guide\n';
+  const boilerBody = 'Boiler reset instructions.\n#home #boiler\n';
+  const toDeleteBody = 'Old note to trash.\n#archive\n';
+  const remoteDeletedBody = 'Will disappear on Drive.\n#home\n';
+
+  const mockDrive = {
+    rootId: 'folder-root',
+    homeId: 'folder-home',
+    travelId: 'folder-travel',
+    trashedRequests: [],
+    uploads: [],
+    downloads: [],
+    filesByParent: {
+      'folder-root': [
+        {
+          id: 'file-readme',
+          name: 'README.txt',
+          mimeType: 'text/plain',
+          modifiedTime: '2026-12-28T10:00:00.000Z',
+          size: String(new TextEncoder().encode(readmeBody).byteLength),
+          parents: ['folder-root'],
+        },
+        {
+          id: 'folder-home',
+          name: 'Home',
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: ['folder-root'],
+        },
+        {
+          id: 'folder-travel',
+          name: 'Travel',
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: ['folder-root'],
+        },
+      ],
+      'folder-home': [
+        {
+          id: 'file-boiler',
+          name: 'Boiler.txt',
+          mimeType: 'text/plain',
+          modifiedTime: '2026-12-28T11:00:00.000Z',
+          size: String(new TextEncoder().encode(boilerBody).byteLength),
+          parents: ['folder-home'],
+        },
+        {
+          id: 'file-to-trash',
+          name: 'Old Note.txt',
+          mimeType: 'text/plain',
+          modifiedTime: '2026-12-28T11:30:00.000Z',
+          size: String(new TextEncoder().encode(toDeleteBody).byteLength),
+          parents: ['folder-home'],
+        },
+        {
+          id: 'file-remote-gone',
+          name: 'Remote Gone.txt',
+          mimeType: 'text/plain',
+          modifiedTime: '2026-12-28T11:45:00.000Z',
+          size: String(new TextEncoder().encode(remoteDeletedBody).byteLength),
+          parents: ['folder-home'],
+        },
+      ],
+      'folder-travel': [],
+    },
+    fileContents: {
+      'file-readme': readmeBody,
+      'file-boiler': boilerBody,
+      'file-to-trash': toDeleteBody,
+      'file-remote-gone': remoteDeletedBody,
+    },
+  };
+
+  function jsonResp(data, status = 200) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: 'OK',
+      async json() {
+        return data;
+      },
+      async text() {
+        return JSON.stringify(data);
+      },
+    };
+  }
+
+  const mockFetch = async (url, options = {}) => {
+    const method = (options.method || 'GET').toUpperCase();
+    const u = new URL(url);
+
+    if (method === 'GET' && u.pathname === '/drive/v3/files') {
+      const q = u.searchParams.get('q') || '';
+      if (q.includes("mimeType = 'application/vnd.google-apps.folder'")) {
+        return jsonResp({ files: [{ id: mockDrive.rootId, name: 'Reference Vault' }] });
+      }
+      const m = /'([^']+)' in parents/.exec(q);
+      return jsonResp({ files: mockDrive.filesByParent[m?.[1]] || [] });
+    }
+
+    if (method === 'GET' && u.pathname === `/drive/v3/files/${mockDrive.rootId}`) {
+      return jsonResp({
+        id: mockDrive.rootId,
+        name: 'Reference Vault',
+        mimeType: 'application/vnd.google-apps.folder',
+        trashed: false,
+      });
+    }
+
+    if (method === 'GET' && u.searchParams.get('alt') === 'media') {
+      const fileId = u.pathname.split('/')[4];
+      mockDrive.downloads.push(fileId);
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        async text() {
+          return mockDrive.fileContents[fileId] || '';
+        },
+      };
+    }
+
+    // PATCH metadata (Drive Trash)
+    if (method === 'PATCH' && u.pathname.startsWith('/drive/v3/files/')) {
+      const fileId = u.pathname.split('/')[4];
+      const payload = JSON.parse(options.body);
+      mockDrive.trashedRequests.push({ fileId, payload });
+      if (payload.trashed === true) {
+        for (const parent of Object.keys(mockDrive.filesByParent)) {
+          mockDrive.filesByParent[parent] = mockDrive.filesByParent[parent].filter(
+            (f) => f.id !== fileId
+          );
+        }
+      }
+      return jsonResp({ id: fileId, trashed: Boolean(payload.trashed) });
+    }
+
+    // Multipart upload (POST create or PATCH update/move/rename)
+    if (
+      (method === 'POST' || method === 'PATCH') &&
+      u.pathname.startsWith('/upload/drive/v3/files')
+    ) {
+      const fileId = method === 'PATCH' ? u.pathname.split('/')[5] : 'file-new-999';
+      const addParents = u.searchParams.get('addParents') || '';
+      const removeParents = u.searchParams.get('removeParents') || '';
+      mockDrive.uploads.push({
+        method,
+        fileId,
+        addParents,
+        removeParents,
+        body: String(options.body),
+      });
+
+      // Reflect in-place move & rename in mockDrive state
+      if (method === 'PATCH') {
+        const metaMatch = /\r\n\r\n(\{[^\r\n]+\})\r\n/.exec(String(options.body));
+        const meta = metaMatch ? JSON.parse(metaMatch[1]) : {};
+        let movedItem = null;
+        for (const p of Object.keys(mockDrive.filesByParent)) {
+          const idx = mockDrive.filesByParent[p].findIndex((f) => f.id === fileId);
+          if (idx !== -1) {
+            movedItem = mockDrive.filesByParent[p][idx];
+            if (addParents && removeParents && p === removeParents) {
+              mockDrive.filesByParent[p].splice(idx, 1);
+            }
+            break;
+          }
+        }
+        if (movedItem) {
+          if (meta.name) movedItem.name = meta.name;
+          if (addParents && removeParents) {
+            movedItem.parents = [addParents];
+            mockDrive.filesByParent[addParents] = mockDrive.filesByParent[addParents] || [];
+            mockDrive.filesByParent[addParents].push(movedItem);
+          }
+          movedItem.modifiedTime = '2026-12-29T10:00:00.000Z';
+        }
+      }
+
+      return jsonResp({
+        id: fileId,
+        modifiedTime: '2026-12-29T10:00:00.000Z',
+        size: String(String(options.body).length),
+      });
+    }
+
+    throw new Error(`Unexpected mocked Drive request: ${method} ${url}`);
+  };
+
+  // Initial pull of all 4 Drive docs
+  const initRes = await syncWithGoogleDrive({
+    folderName: 'Reference Vault',
+    syncIndexMd: false,
+    fetchImpl: mockFetch,
+    tokenOverride: 'tok-v060',
+  });
+  assert.equal(initRes.pulled, 4);
+  assert.equal(initRes.trashed, 0);
+  assert.equal(initRes.pruned, 0);
+
+  // --- Test A: Queued deletion tombstone -> PATCH {"trashed": true}, cleared, not re-pulled ---
+  await deleteDocument('Home/Old Note.txt');
+  await putDeletion({ relPath: 'Home/Old Note.txt', driveFileId: 'file-to-trash' });
+
+  // --- Test B: Rename & move Drive-backed note -> PATCH with new name + addParents/removeParents ---
+  await renameDocument('Home/Boiler.txt', 'Travel/Heating Guide.txt');
+
+  mockDrive.trashedRequests.length = 0;
+  mockDrive.uploads.length = 0;
+  mockDrive.downloads.length = 0;
+
+  const syncRes = await syncWithGoogleDrive({
+    folderName: 'Reference Vault',
+    folderId: initRes.folderId,
+    syncIndexMd: false,
+    fetchImpl: mockFetch,
+    tokenOverride: 'tok-v060',
+  });
+
+  // Verify deletion tombstone trashed & cleared
+  assert.equal(syncRes.trashed, 1);
+  assert.equal(mockDrive.trashedRequests.length, 1);
+  assert.equal(mockDrive.trashedRequests[0].fileId, 'file-to-trash');
+  assert.deepEqual(mockDrive.trashedRequests[0].payload, { trashed: true });
+  assert.deepEqual(await getAllDeletions(), []);
+  assert.equal(await getDocument('Home/Old Note.txt'), null);
+
+  // Verify renamed/moved file used PATCH in place (no POST duplicate!) with addParents & removeParents
+  assert.equal(syncRes.pushed, 1);
+  assert.equal(mockDrive.uploads.length, 1);
+  assert.equal(mockDrive.uploads[0].method, 'PATCH');
+  assert.equal(mockDrive.uploads[0].fileId, 'file-boiler');
+  assert.equal(mockDrive.uploads[0].addParents, 'folder-travel');
+  assert.equal(mockDrive.uploads[0].removeParents, 'folder-home');
+  assert.ok(mockDrive.uploads[0].body.includes('"name":"Heating Guide.txt"'));
+
+  // Old path was NOT re-pulled as a duplicate!
+  assert.equal(await getDocument('Home/Boiler.txt'), null);
+  const movedDoc = await getDocument('Travel/Heating Guide.txt');
+  assert.ok(movedDoc);
+  assert.equal(movedDoc.dirty, false);
+  assert.equal(movedDoc.driveFileId, 'file-boiler');
+
+  // --- Test C: forceFullSync: true re-pulls unchanged files, prunes remotely-deleted clean Drive docs, preserves local dirty notes ---
+  // Remove 'file-remote-gone' directly on Drive (simulating delete from another device)
+  mockDrive.filesByParent['folder-home'] = mockDrive.filesByParent['folder-home'].filter(
+    (f) => f.id !== 'file-remote-gone'
+  );
+
+  // Add an unsynced local dirty note + edit README.txt locally (dirty)
+  const localReadme = await getDocument('README.txt');
+  await putDocument({
+    ...localReadme,
+    body: 'Unsaved local edit on README.\n#guide\n',
+    dirty: true,
+  });
+  await putDocument(
+    parsePlainNote('Home/Draft Note.txt', 'Brand new dirty local draft.\n#home\n', Date.now(), {
+      dirty: true,
+      source: 'local',
+    })
+  );
+
+  // Note: mockDrive now has README.txt (locally dirty) and Travel/Heating Guide.txt (clean, unchanged)
+  // Locally we also have Home/Remote Gone.txt (clean, source: 'drive') which should be pruned!
+  mockDrive.downloads.length = 0;
+  mockDrive.uploads.length = 0;
+
+  // For this test we also block uploading by keeping Draft Note clean or letting it push cleanly;
+  // check that dirty README was NOT overwritten by Drive pull during forceFullSync!
+  const fullRes = await syncWithGoogleDrive({
+    folderName: 'Reference Vault',
+    folderId: initRes.folderId,
+    syncIndexMd: false,
+    forceFullSync: true,
+    fetchImpl: mockFetch,
+    tokenOverride: 'tok-v060',
+  });
+
+  // Heating Guide.txt was unchanged on Drive yet was re-downloaded because forceFullSync === true
+  assert.ok(mockDrive.downloads.includes('file-boiler'));
+  assert.equal(fullRes.pulled, 1);
+  // Remote Gone.txt (clean Drive doc missing remotely) was pruned
+  assert.equal(fullRes.pruned, 1);
+  assert.equal(await getDocument('Home/Remote Gone.txt'), null);
+  // Dirty README.txt was NOT overwritten by old Drive content (and was pushed instead!)
+  assert.equal(mockDrive.downloads.includes('file-readme'), false);
+  const afterReadme = await getDocument('README.txt');
+  assert.equal(afterReadme.body, 'Unsaved local edit on README.\n#guide\n');
+  // Local dirty draft was preserved (and pushed)
+  assert.ok(await getDocument('Home/Draft Note.txt'));
+
+  // Direct trashDriveFileNow with tokenOverride succeeds
+  const trashedDirect = await trashDriveFileNow('file-readme', {
+    fetchImpl: mockFetch,
+    tokenOverride: 'tok-v060',
+  });
+  assert.equal(trashedDirect, true);
+});
+
 

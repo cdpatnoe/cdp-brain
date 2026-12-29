@@ -24,6 +24,10 @@ import {
 import { extractPdfTextFromBuffer } from './pdfText.js';
 import { scanSensitive } from './privacy.js';
 import {
+  deleteBlob,
+  deleteDeletion,
+  deleteDocument,
+  getAllDeletions,
   getAllDocuments,
   getBlob,
   putBlob,
@@ -355,7 +359,26 @@ async function listFolderChildren(fetchImpl, token, parentId) {
   return all;
 }
 
-async function uploadMultipartText(fetchImpl, token, { fileId = '', name, parentId, mimeType, content }) {
+function buildUploadUrl(fileId, parentId, oldParentId) {
+  const isUpdate = Boolean(fileId);
+  const params = new URLSearchParams({
+    uploadType: 'multipart',
+    fields: 'id,name,modifiedTime,size,parents',
+  });
+  if (isUpdate && parentId && oldParentId && parentId !== oldParentId) {
+    params.set('addParents', parentId);
+    params.set('removeParents', oldParentId);
+  }
+  return isUpdate
+    ? `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(fileId)}?${params.toString()}`
+    : `${DRIVE_UPLOAD_BASE}/files?${params.toString()}`;
+}
+
+async function uploadMultipartText(
+  fetchImpl,
+  token,
+  { fileId = '', name, parentId, oldParentId = '', mimeType, content }
+) {
   const boundary = `refvault_boundary_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const isUpdate = Boolean(fileId);
   const metadata = isUpdate
@@ -371,9 +394,7 @@ async function uploadMultipartText(fetchImpl, token, { fileId = '', name, parent
     `${content}\r\n` +
     `--${boundary}--`;
 
-  const url = isUpdate
-    ? `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,name,modifiedTime,size`
-    : `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,modifiedTime,size`;
+  const url = buildUploadUrl(fileId, parentId, oldParentId);
 
   return driveJsonRequest(fetchImpl, token, url, {
     method: isUpdate ? 'PATCH' : 'POST',
@@ -382,7 +403,11 @@ async function uploadMultipartText(fetchImpl, token, { fileId = '', name, parent
   });
 }
 
-async function uploadMultipartBinary(fetchImpl, token, { fileId = '', name, parentId, mimeType, bytes }) {
+async function uploadMultipartBinary(
+  fetchImpl,
+  token,
+  { fileId = '', name, parentId, oldParentId = '', mimeType, bytes }
+) {
   const boundary = `refvault_bin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const isUpdate = Boolean(fileId);
   const metadata = isUpdate
@@ -403,15 +428,50 @@ async function uploadMultipartBinary(fetchImpl, token, { fileId = '', name, pare
   payload.set(bytes, preamble.byteLength);
   payload.set(epilogue, preamble.byteLength + bytes.byteLength);
 
-  const url = isUpdate
-    ? `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,name,modifiedTime,size`
-    : `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,modifiedTime,size`;
+  const url = buildUploadUrl(fileId, parentId, oldParentId);
 
   return driveJsonRequest(fetchImpl, token, url, {
     method: isUpdate ? 'PATCH' : 'POST',
     headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
     body: payload,
   });
+}
+
+/**
+ * Move an existing Google Drive file into Google Drive Trash (`PATCH` with
+ * `{"trashed": true}`). Never performs permanent deletion.
+ *
+ * Returns `true` if trashed, or `false` if not connected or `driveFileId` is empty.
+ *
+ * @param {string} driveFileId
+ * @param {object} [options]
+ * @param {typeof fetch} [options.fetchImpl=globalThis.fetch]
+ * @param {string | null} [options.tokenOverride=null]
+ * @returns {Promise<boolean>}
+ */
+export async function trashDriveFileNow(
+  driveFileId,
+  { fetchImpl = globalThis.fetch, tokenOverride = null } = {}
+) {
+  const trimmedId = String(driveFileId ?? '').trim();
+  if (!trimmedId) return false;
+
+  const token = tokenOverride || (isDriveConnected() ? accessToken : null);
+  if (!token) return false;
+
+  if (typeof fetchImpl !== 'function') return false;
+
+  await driveJsonRequest(
+    fetchImpl,
+    token,
+    `${DRIVE_API_BASE}/files/${encodeURIComponent(trimmedId)}?fields=id,trashed`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify({ trashed: true }),
+    }
+  );
+  return true;
 }
 
 async function ensureFolderPath(fetchImpl, token, folderPath, folderIdByPath) {
@@ -449,16 +509,18 @@ async function ensureFolderPath(fetchImpl, token, folderPath, folderIdByPath) {
  * @param {string} [options.folderId='']
  * @param {boolean} [options.syncIndexMd=true]
  * @param {boolean} [options.allowSensitive=false]
+ * @param {boolean} [options.forceFullSync=false]
  * @param {(message: string) => void | null} [options.onProgress=null]
  * @param {typeof fetch} [options.fetchImpl=globalThis.fetch]
  * @param {string | null} [options.tokenOverride=null]
- * @returns {Promise<{ folderId: string, folderName: string, pulled: number, skipped: number, pushed: number, blockedSensitive: Array<{ relPath: string, title: string, findings: Array<object> }>, indexSynced: boolean, warnings: string[], syncedAt: string }>}
+ * @returns {Promise<{ folderId: string, folderName: string, pulled: number, skipped: number, pushed: number, trashed: number, pruned: number, blockedSensitive: Array<{ relPath: string, title: string, findings: Array<object> }>, indexSynced: boolean, warnings: string[], syncedAt: string }>}
  */
 export async function syncWithGoogleDrive({
   folderName = 'Reference Vault',
   folderId = '',
   syncIndexMd = true,
   allowSensitive = false,
+  forceFullSync = false,
   onProgress = null,
   fetchImpl = globalThis.fetch,
   tokenOverride = null,
@@ -539,12 +601,15 @@ export async function syncWithGoogleDrive({
         : ext;
       const relPath =
         folderPath === '/' ? normalizedName : `${folderPath}/${normalizedName}`;
+      const remoteParentId =
+        Array.isArray(entry.parents) && entry.parents.length > 0 ? entry.parents[0] : currentId;
 
       remoteFiles.push({
         id: entry.id,
         name: normalizedName,
         relPath,
         folder: folderPath,
+        parentId: remoteParentId,
         mimeType: entry.mimeType || '',
         isGoogleDoc,
         ext: normalizedExt,
@@ -554,16 +619,73 @@ export async function syncWithGoogleDrive({
     }
   }
 
-  // Step 2: Incremental pull from Drive into IndexedDB.
+  const remoteIdByPath = new Map(remoteFiles.map((r) => [r.relPath, r.id]));
+  const remoteParentById = new Map(remoteFiles.map((r) => [r.id, r.parentId]));
+
+  // Step 0: Process queued Drive deletions (move to reversible Google Drive Trash).
+  const pendingDeletions = await getAllDeletions();
+  const deletedRelPaths = new Set();
+  const deletedDriveIds = new Set();
+  let trashed = 0;
+
+  for (const deletion of pendingDeletions) {
+    const relPath = deletion?.relPath || '';
+    if (!relPath) continue;
+    const targetId = deletion.driveFileId || remoteIdByPath.get(relPath) || '';
+    deletedRelPaths.add(relPath);
+    if (targetId) {
+      deletedDriveIds.add(targetId);
+    }
+
+    if (!targetId) {
+      await deleteDeletion(relPath);
+      continue;
+    }
+
+    report(`Moving ${relPath} to Google Drive Trash…`);
+    try {
+      await trashDriveFileNow(targetId, { fetchImpl, tokenOverride: token });
+      await deleteDeletion(relPath);
+      if (remoteIdByPath.get(relPath) === targetId) {
+        remoteIdByPath.delete(relPath);
+      }
+      trashed += 1;
+    } catch (err) {
+      if (String(err?.message || '').includes('(404)')) {
+        await deleteDeletion(relPath);
+      } else {
+        warnings.push(`Failed to trash ${relPath}: ${err.message}`);
+      }
+    }
+  }
+
+  // Step 2: Pull from Drive into IndexedDB (incremental or full re-sync).
   const existingDocs = await getAllDocuments();
   const localByPath = new Map(existingDocs.map((d) => [d.relPath, d]));
-  const remoteIdByPath = new Map(remoteFiles.map((r) => [r.relPath, r.id]));
+  const dirtyLocalByDriveId = new Map();
+  for (const doc of existingDocs) {
+    if (doc.dirty && doc.driveFileId) {
+      dirtyLocalByDriveId.set(doc.driveFileId, doc);
+    }
+  }
 
   let pulled = 0;
   let skipped = 0;
+  let pruned = 0;
   const encoder = new TextEncoder();
 
   for (const remote of remoteFiles) {
+    // Skip any remote file that is queued for deletion / just trashed.
+    if (deletedRelPaths.has(remote.relPath) || deletedDriveIds.has(remote.id)) {
+      continue;
+    }
+
+    // Preserve locally renamed/moved dirty Drive docs until Step 3 pushes them.
+    if (dirtyLocalByDriveId.has(remote.id)) {
+      skipped += 1;
+      continue;
+    }
+
     const local = localByPath.get(remote.relPath);
 
     // Preserve unsynced local edits so push handles them cleanly.
@@ -572,14 +694,14 @@ export async function syncWithGoogleDrive({
       continue;
     }
 
-    // Incremental skip if Drive modifiedTime and size match IndexedDB.
+    // Incremental skip if Drive modifiedTime and size match IndexedDB (bypassed on forceFullSync).
     const sameModified =
       Boolean(local && remote.modifiedTime) &&
       local.driveModifiedTime === remote.modifiedTime;
     const sameSize =
       remote.size === null || Number(local?.size ?? -1) === Number(remote.size);
 
-    if (local && sameModified && sameSize) {
+    if (!forceFullSync && local && sameModified && sameSize) {
       skipped += 1;
       continue;
     }
@@ -667,7 +789,32 @@ export async function syncWithGoogleDrive({
     }
   }
 
-  // Step 3: Push locally modified (`dirty: true`) notes & attachments.
+  // On forceFullSync, prune clean Drive-sourced local docs that no longer exist on Drive.
+  if (forceFullSync) {
+    const liveRemotePaths = new Set();
+    const liveRemoteIds = new Set();
+    for (const remote of remoteFiles) {
+      if (deletedRelPaths.has(remote.relPath) || deletedDriveIds.has(remote.id)) {
+        continue;
+      }
+      liveRemotePaths.add(remote.relPath);
+      liveRemoteIds.add(remote.id);
+    }
+
+    for (const doc of existingDocs) {
+      if (doc.dirty || doc.source !== 'drive') continue;
+      const existsByPath = liveRemotePaths.has(doc.relPath);
+      const existsById = Boolean(doc.driveFileId) && liveRemoteIds.has(doc.driveFileId);
+      if (!existsByPath && !existsById) {
+        await deleteDocument(doc.relPath);
+        await deleteBlob(doc.relPath);
+        localByPath.delete(doc.relPath);
+        pruned += 1;
+      }
+    }
+  }
+
+  // Step 3: Push locally modified (`dirty: true`) notes & attachments (including in-place rename & folder move).
   const currentDocs = await getAllDocuments();
   const dirtyDocs = currentDocs.filter((doc) => doc.dirty);
   let pushed = 0;
@@ -698,20 +845,26 @@ export async function syncWithGoogleDrive({
         folderIdByPath
       );
       const targetFileId = doc.driveFileId || remoteIdByPath.get(doc.relPath) || '';
+      const oldParentId = targetFileId ? remoteParentById.get(targetFileId) || '' : '';
       const uploaded = await uploadMultipartText(fetchImpl, token, {
         fileId: targetFileId,
         name: filename,
         parentId,
+        oldParentId,
         mimeType: ext === '.md' ? 'text/markdown' : 'text/plain',
         content,
       });
 
+      const resolvedId = uploaded.id || targetFileId;
+      if (resolvedId) {
+        remoteParentById.set(resolvedId, parentId);
+      }
       const contentBytes = encoder.encode(content).byteLength;
       await putDocument({
         ...doc,
         dirty: false,
         source: 'drive',
-        driveFileId: uploaded.id || targetFileId,
+        driveFileId: resolvedId,
         driveModifiedTime: uploaded.modifiedTime || new Date().toISOString(),
         size: uploaded.size != null ? Number(uploaded.size) : contentBytes,
       });
@@ -741,20 +894,26 @@ export async function syncWithGoogleDrive({
         folderIdByPath
       );
       const targetFileId = doc.driveFileId || remoteIdByPath.get(doc.relPath) || '';
+      const oldParentId = targetFileId ? remoteParentById.get(targetFileId) || '' : '';
       const ab = await blob.arrayBuffer();
       const uploaded = await uploadMultipartBinary(fetchImpl, token, {
         fileId: targetFileId,
         name: filename,
         parentId,
+        oldParentId,
         mimeType: EXT_TO_MIME[ext] || blob.type || 'application/octet-stream',
         bytes: new Uint8Array(ab),
       });
 
+      const resolvedId = uploaded.id || targetFileId;
+      if (resolvedId) {
+        remoteParentById.set(resolvedId, parentId);
+      }
       await putDocument({
         ...doc,
         dirty: false,
         source: 'drive',
-        driveFileId: uploaded.id || targetFileId,
+        driveFileId: resolvedId,
         driveModifiedTime: uploaded.modifiedTime || new Date().toISOString(),
         size: uploaded.size != null ? Number(uploaded.size) : ab.byteLength,
       });
@@ -788,6 +947,8 @@ export async function syncWithGoogleDrive({
     pulled,
     skipped,
     pushed,
+    trashed,
+    pruned,
     blockedSensitive,
     indexSynced,
     warnings,

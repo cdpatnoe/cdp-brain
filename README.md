@@ -18,10 +18,13 @@ See [PLAN.md](PLAN.md), [ANTIGRAVITY_SPEC.md](ANTIGRAVITY_SPEC.md), and [AGENTS.
 
 Open **`https://cdpatnoe.github.io/reference-vault/`** in Chrome/Safari on any Mac or Chrome on Android:
 
-1. **Install to device:** Use **Add to Home Screen** (Android) or **Install / Add to Dock** (macOS). The Service Worker (`pwa/sw.js`) caches the app shell for instant offline launches.
+1. **Install to device & Android Quick-Capture:** Use **Add to Home Screen** (Android) or **Install / Add to Dock** (macOS). The Service Worker (`pwa/sw.js`) caches the app shell for instant offline launches, and on Android the installed PWA registers as a **Web Share Target**—tap **Share → RefVault** from Android Chrome, Files, or Photos to save text, links, PDFs, or images straight into your vault.
 2. **Import from Notion in the browser:** Open **Settings → Import from Notion** and pick your Notion `Markdown & CSV` `.zip` (works on Android & macOS, including nested zips) or unzipped folder—always previews with redacted privacy checks before saving.
-3. **Connect Google Drive (one-time per browser):** Click **Settings**, follow the built-in 5-step guide to paste your personal Google OAuth Client ID (Authorized JavaScript Origin: `https://cdpatnoe.github.io`), and click **Connect Google Drive → Sync Now**. OAuth tokens stay strictly in memory (never written to `localStorage` or IndexedDB), and a built-in privacy scanner warns before saving or uploading notes with sensitive reference patterns (`NI`, `UTR`, `passport`, `SSN`, `policy`).
-4. **Works offline immediately:** Browse/edit plain-text notes in IndexedDB, import local `.txt`/`.md`/`.pdf`/image files, or export a JSON backup without signing in.
+3. **Connect Google Drive (one-time per browser):** Click **Settings**, follow the built-in 5-step guide to paste your personal Google OAuth Client ID (Authorized JavaScript Origin: `https://cdpatnoe.github.io`), and click **Connect Google Drive → Sync Now** (or **Force Full Re-Sync** in Settings to refresh every file from scratch). OAuth tokens stay strictly in memory (never written to `localStorage` or IndexedDB), and a built-in privacy scanner warns before saving or uploading notes with sensitive reference patterns (`NI`, `UTR`, `passport`, `SSN`, `policy`).
+4. **Organize & clean up anywhere (two-way sync):**
+   - **Move / Rename & custom folders:** Use **Move / Rename** on any note, PDF, or image (or create a custom folder right inside **New Note** / **Move / Rename**)—renames and folder moves sync cleanly in place on Google Drive.
+   - **Two-way Delete with Drive Trash:** Delete locally with an optional **Also move to Google Drive Trash** checkbox; if you are offline, the deletion is queued automatically and trashed on Drive during your next sync.
+5. **Works offline & portable exports:** Browse/edit plain-text notes in IndexedDB, import local `.txt`/`.md`/`.pdf`/image files, export a JSON backup, or use **Settings → Export Plain Files (`.zip`)** to download a standard archive containing all `.txt` notes, original `.pdf`/image files, and a generated `_index.md`—no sign-in required.
 
 ## Quick Start (Python CLI on macOS / Linux / Windows)
 
