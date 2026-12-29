@@ -1,4 +1,4 @@
-"""On-demand, local-only accessible web UI server for Reference Vault.
+"""On-demand, local-only accessible web UI server for cdp-brain.
 
 Uses Python standard library ``http.server`` only (zero external web frameworks,
 zero background daemons) and binds strictly to loopback addresses. Serves pure
@@ -24,9 +24,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from refvault.db import DocumentRow, SearchHit, list_documents, open_db, search_documents
-from refvault.indexer import INDEX_FILENAME, index_vault
-from refvault.parsers import (
+from cdp_brain.db import DocumentRow, SearchHit, list_documents, open_db, search_documents
+from cdp_brain.indexer import INDEX_FILENAME, index_vault
+from cdp_brain.parsers import (
     SUPPORTED_EXTENSIONS,
     SUPPORTED_IMAGE_EXTENSIONS,
     SUPPORTED_PDF_EXTENSIONS,
@@ -76,7 +76,7 @@ def _normalize_bind_host(host: str) -> str:
         cleaned = "::1"
     if cleaned not in ALLOWED_LOOPBACK_HOSTS:
         raise ValueError(
-            f"Refusing to bind Reference Vault Web UI to non-loopback host {host!r}. "
+            f"Refusing to bind cdp-brain Web UI to non-loopback host {host!r}. "
             "Only 127.0.0.1, ::1, or localhost are allowed."
         )
     return cleaned
@@ -329,7 +329,7 @@ class VaultHTTPServer(ThreadingHTTPServer):
 
 
 class VaultRequestHandler(BaseHTTPRequestHandler):
-    """HTTP handler for the local Reference Vault web UI and JSON API."""
+    """HTTP handler for the local cdp-brain web UI and JSON API."""
 
     server: VaultHTTPServer
     protocol_version = "HTTP/1.1"
@@ -384,11 +384,11 @@ class VaultRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _check_csrf_token(self) -> bool:
-        provided = self.headers.get("X-RefVault-Token", "")
+        provided = self.headers.get("X-CDP-Brain-Token", "")
         if not provided or not secrets.compare_digest(provided, self.server.csrf_token):
             self._send_json(
                 HTTPStatus.FORBIDDEN,
-                {"error": "Forbidden: missing or invalid X-RefVault-Token header."},
+                {"error": "Forbidden: missing or invalid X-CDP-Brain-Token header."},
             )
             return False
         return True
@@ -833,7 +833,7 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> VaultHTTPServer:
-    """Create a loopback-only ``ThreadingHTTPServer`` for Reference Vault."""
+    """Create a loopback-only ``ThreadingHTTPServer`` for cdp-brain."""
     bind_host = _normalize_bind_host(host)
     if not isinstance(port, int) or port < 0 or port > 65535:
         raise ValueError(f"Port must be an integer between 0 and 65535, got {port!r}.")
@@ -866,10 +866,10 @@ def serve_vault(
     port: int = 8765,
     open_browser: bool = False,
 ) -> None:
-    """Start the local-only Reference Vault web UI until interrupted (Ctrl+C)."""
+    """Start the local-only cdp-brain web UI until interrupted (Ctrl+C)."""
     server = create_server(vault_path, db_path, host=host, port=port)
     url = server.base_url
-    print(f"Reference Vault Web UI running at {url} (local-only, press Ctrl+C to stop)")
+    print(f"cdp-brain Web UI running at {url} (local-only, press Ctrl+C to stop)")
     if open_browser:
         webbrowser.open(url)
     try:

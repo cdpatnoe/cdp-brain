@@ -1,6 +1,6 @@
 /**
- * Offline-first IndexedDB storage (`RefVaultDB`) and non-secret settings store
- * for Reference Vault PWA.
+ * Offline-first IndexedDB storage (`CDPBrainDB`) and non-secret settings store
+ * for cdp-brain PWA.
  *
  * Security invariant: OAuth access tokens are NEVER persisted to `localStorage`
  * or `IndexedDB`. Only non-secret UI/sync preferences live in `localStorage`.
@@ -11,16 +11,17 @@
 
 import { getTitleFromRelPath, parsePlainNote } from './notes.js';
 
-const DB_NAME = 'RefVaultDB';
+const DB_NAME = 'CDPBrainDB';
 const DB_VERSION = 2;
 const STORE_DOCUMENTS = 'documents';
 const STORE_BLOBS = 'blobs';
 const STORE_DELETIONS = 'deletions';
-const SETTINGS_KEY = 'refvault_pwa_settings_v1';
+const SETTINGS_KEY = 'cdp_brain_settings_v1';
+const LEGACY_SETTINGS_KEY = 'refvault_pwa_settings_v1';
 
 const DEFAULT_SETTINGS = Object.freeze({
   googleClientId: '',
-  vaultFolderName: 'Reference Vault',
+  vaultFolderName: 'cdp-brain',
   vaultFolderId: '',
   theme: 'system',
   lastSyncAt: '',
@@ -121,7 +122,7 @@ function transactionDone(tx) {
 }
 
 /**
- * Open (or upgrade) the `RefVaultDB` IndexedDB database (version 2).
+ * Open (or upgrade) the `CDPBrainDB` IndexedDB database (version 2).
  * Returns `null` when running in an environment without `indexedDB`.
  *
  * @returns {Promise<IDBDatabase | null>}
@@ -157,7 +158,7 @@ export function openVaultDB() {
     };
     req.onerror = () => {
       cachedDbPromise = null;
-      reject(req.error || new Error('Failed to open RefVaultDB.'));
+      reject(req.error || new Error('Failed to open CDPBrainDB.'));
     };
   });
 
@@ -461,7 +462,7 @@ function buildStarterNotes() {
     {
       relPath: 'README.txt',
       raw: [
-        'A lightweight, offline-first personal reference vault backed by plain .txt notes, original PDFs, and optional Google Drive sync.',
+        'cdp-brain is a lightweight, offline-first personal brain backed by plain .txt notes, original PDFs, images, and optional Google Drive sync.',
         '',
         'Folder Layout:',
         '- Home/ — Appliance manuals, paint codes, warranties, and maintenance checklists.',
@@ -610,14 +611,24 @@ function sanitizeSettings(raw) {
 
 /**
  * Load non-secret PWA preferences from `localStorage`.
+ * If `cdp_brain_settings_v1` is absent but legacy `refvault_pwa_settings_v1`
+ * exists, seamlessly migrate those non-secret preferences (e.g. `googleClientId`).
  *
  * @returns {{ googleClientId: string, vaultFolderName: string, vaultFolderId: string, theme: string, lastSyncAt: string, syncIndexMd: boolean, customFolders: string[] }}
  */
 export function loadSettings() {
   let rawJson = null;
+  let migratedFromLegacy = false;
   if (hasLocalStorage()) {
     try {
       rawJson = globalThis.localStorage.getItem(SETTINGS_KEY);
+      if (!rawJson) {
+        const legacyJson = globalThis.localStorage.getItem(LEGACY_SETTINGS_KEY);
+        if (legacyJson) {
+          rawJson = legacyJson;
+          migratedFromLegacy = true;
+        }
+      }
     } catch {
       rawJson = null;
     }
@@ -630,7 +641,15 @@ export function loadSettings() {
   }
 
   try {
-    return sanitizeSettings(JSON.parse(rawJson));
+    const sanitized = sanitizeSettings(JSON.parse(rawJson));
+    if (migratedFromLegacy && hasLocalStorage()) {
+      try {
+        globalThis.localStorage.setItem(SETTINGS_KEY, JSON.stringify(sanitized));
+      } catch {
+        // Ignore quota/private-mode storage write failures gracefully.
+      }
+    }
+    return sanitized;
   } catch {
     return { ...DEFAULT_SETTINGS, customFolders: [] };
   }
@@ -758,7 +777,7 @@ export async function importVaultBackup(jsonString) {
   }
 
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.documents)) {
-    throw new Error('Invalid Reference Vault backup format.');
+    throw new Error('Invalid cdp-brain backup format.');
   }
 
   let importedDocuments = 0;

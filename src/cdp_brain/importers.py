@@ -1,7 +1,7 @@
 """One-time migration helpers for Notion Markdown+CSV and Evernote .enex exports.
 
 Pure Python standard library only. All importers default to ``dry_run=True`` and
-block notes flagged by :func:`refvault.privacy.scan_sensitive` unless
+block notes flagged by :func:`cdp_brain.privacy.scan_sensitive` unless
 ``allow_sensitive=True`` is explicitly passed.
 """
 
@@ -24,14 +24,14 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
-from refvault.indexer import INDEX_FILENAME, IndexStats, index_vault
-from refvault.parsers import (
+from cdp_brain.indexer import INDEX_FILENAME, IndexStats, index_vault
+from cdp_brain.parsers import (
     SUPPORTED_IMAGE_EXTENSIONS,
     SUPPORTED_PDF_EXTENSIONS,
     extract_inline_tags,
     parse_frontmatter,
 )
-from refvault.privacy import SensitiveFinding, scan_sensitive
+from cdp_brain.privacy import SensitiveFinding, scan_sensitive
 
 _ATTACHMENT_EXTENSIONS = SUPPORTED_PDF_EXTENSIONS | SUPPORTED_IMAGE_EXTENSIONS
 _IGNORED_FILENAMES = frozenset({INDEX_FILENAME, "desktop.ini", "Thumbs.db", "Icon\r"})
@@ -597,7 +597,7 @@ def import_notion(
     """Import a Notion Markdown + CSV export into *vault_path*.
 
     Defaults to ``dry_run=True`` (writes nothing). Any note flagged by
-    :func:`refvault.privacy.scan_sensitive` is skipped unless
+    :func:`cdp_brain.privacy.scan_sensitive` is skipped unless
     ``allow_sensitive=True``.
     """
     source_root = Path(source_dir).expanduser().resolve()
@@ -1437,7 +1437,7 @@ def import_enex(
     """Import an Evernote ``.enex`` XML export into *vault_path* as plain-text ``.txt`` notes.
 
     Defaults to ``dry_run=True`` (writes nothing). Any note flagged by
-    :func:`refvault.privacy.scan_sensitive` is skipped unless
+    :func:`cdp_brain.privacy.scan_sensitive` is skipped unless
     ``allow_sensitive=True``.
     """
     source_file = Path(enex_path).expanduser().resolve()

@@ -1,4 +1,4 @@
-"""Command-line interface for Reference Vault (Phases 1–4)."""
+"""Command-line interface for cdp-brain (Phases 1–4)."""
 
 from __future__ import annotations
 
@@ -7,19 +7,19 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from refvault import __version__
-from refvault.capture import add_note, open_file, resolve_open_target
-from refvault.config import (
+from cdp_brain import __version__
+from cdp_brain.capture import add_note, open_file, resolve_open_target
+from cdp_brain.config import (
     DEFAULT_DB_PATH,
     expand_path,
     get_config_path,
     load_config,
     resolve_config,
 )
-from refvault.importers import format_import_report, import_enex, import_notion
-from refvault.indexer import index_vault, init_vault
-from refvault.search import find_documents, format_search_results
-from refvault.webui import serve_vault
+from cdp_brain.importers import format_import_report, import_enex, import_notion
+from cdp_brain.indexer import index_vault, init_vault
+from cdp_brain.search import find_documents, format_search_results
+from cdp_brain.webui import serve_vault
 
 
 def _add_common_vault_args(parser: argparse.ArgumentParser) -> None:
@@ -39,15 +39,15 @@ def _add_common_vault_args(parser: argparse.ArgumentParser) -> None:
         "--config",
         type=str,
         default=None,
-        help="Path to config.toml (default: ~/.config/refvault/config.toml).",
+        help="Path to config.toml (default: ~/.config/cdp-brain/config.toml).",
     )
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="vault",
+        prog="cdp-brain",
         description=(
-            "Reference Vault — offline-first plain-text (.txt) and PDF vault "
+            "cdp-brain — offline-first plain-text (.txt) and PDF personal brain "
             "backed by local SQLite FTS5."
         ),
     )
@@ -64,7 +64,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--vault",
         type=str,
         default=None,
-        help="Path to the Reference Vault directory (defaults to configured vault_path or current directory).",
+        help="Path to the cdp-brain directory (defaults to configured vault_path or current directory).",
     )
     init_parser.add_argument(
         "--db",
@@ -76,7 +76,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--config",
         type=str,
         default=None,
-        help="Path to config.toml (default: ~/.config/refvault/config.toml).",
+        help="Path to config.toml (default: ~/.config/cdp-brain/config.toml).",
     )
     init_parser.add_argument(
         "--no-config",
@@ -290,12 +290,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
         write_config=not args.no_config,
     )
 
-    print(f"Initialized Reference Vault at: {result.vault_path}")
+    print(f"Initialized cdp-brain at: {result.vault_path}")
     if result.created_folders:
         print(f"  Created folders: {', '.join(result.created_folders)}")
     else:
         print("  Starter folders: already present")
-    print(f"  README.md: {'created' if result.created_readme else 'existing'}")
+    print(f"  README.txt: {'created' if result.created_readme else 'existing'}")
     print(f"  _index.md: {'created' if result.created_index else 'existing'}")
     print(f"  SQLite FTS5 DB: {result.db_path}")
     if result.config_path is not None:
@@ -446,7 +446,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for `vault`."""
+    """CLI entrypoint for `cdp-brain`."""
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:

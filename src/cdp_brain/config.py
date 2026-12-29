@@ -1,4 +1,4 @@
-"""Configuration loading and saving for Reference Vault."""
+"""Configuration loading and saving for cdp-brain."""
 
 from __future__ import annotations
 
@@ -7,14 +7,14 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_CONFIG_PATH = Path.home() / ".config" / "refvault" / "config.toml"
-DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "refvault" / "index.db"
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "cdp-brain" / "config.toml"
+DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "cdp-brain" / "index.db"
 STARTER_FOLDERS: tuple[str, ...] = ("Personal IDs", "Travel", "Home", "Taxes")
 
 
 @dataclass(frozen=True)
 class VaultConfig:
-    """Resolved paths for the Reference Vault and its out-of-vault SQLite index."""
+    """Resolved paths for cdp-brain and its out-of-vault SQLite index."""
 
     vault_path: Path
     db_path: Path = DEFAULT_DB_PATH
@@ -38,7 +38,7 @@ def get_config_path(override: str | Path | None = None) -> Path:
     """Resolve the config.toml path from CLI override, env var, or default."""
     if override is not None:
         return expand_path(override)
-    env_path = os.environ.get("REFVAULT_CONFIG")
+    env_path = os.environ.get("CDP_BRAIN_CONFIG")
     if env_path:
         return expand_path(env_path)
     return DEFAULT_CONFIG_PATH
@@ -68,7 +68,7 @@ def save_config(config: VaultConfig, config_path: Path) -> Path:
     """Persist VaultConfig as clean TOML without external dependencies."""
     config_path.parent.mkdir(parents=True, exist_ok=True)
     content = (
-        "# Reference Vault configuration\n"
+        "# cdp-brain configuration\n"
         f'vault_path = "{_toml_escape(str(config.vault_path))}"\n'
         f'db_path = "{_toml_escape(str(config.db_path))}"\n'
     )
@@ -92,7 +92,7 @@ def resolve_config(
         vault_path = stored.vault_path
     else:
         raise ValueError(
-            f"Vault path not configured. Pass --vault PATH or run `vault init --vault PATH` "
+            f"Vault path not configured. Pass --vault PATH or run `cdp-brain init --vault PATH` "
             f"(checked {cfg_path})."
         )
 

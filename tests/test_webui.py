@@ -1,4 +1,4 @@
-"""Unit tests for Reference Vault Phase 4 (local-only accessible plain-text Web UI server)."""
+"""Unit tests for cdp-brain Phase 4 (local-only accessible plain-text Web UI server)."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from refvault.indexer import INDEX_FILENAME, README_FILENAME, index_vault, init_vault
-from refvault.webui import (
+from cdp_brain.indexer import INDEX_FILENAME, README_FILENAME, index_vault, init_vault
+from cdp_brain.webui import (
     CSP_HEADER,
     STATIC_DIR,
     _is_valid_loopback_host_header,
@@ -106,7 +106,7 @@ class TestWebUIServer(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.vault_dir = self.root / "Reference Vault"
+        self.vault_dir = self.root / "cdp-brain"
         self.db_path = self.root / "state" / "index.db"
         self.outside_file = self.root / "outside-secret.txt"
         self.outside_file.write_text("TOP SECRET OUTSIDE VAULT", encoding="utf-8")
@@ -260,7 +260,7 @@ class TestWebUIServer(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("cache-control"), "no-store")
         payload = json.loads(data)
-        self.assertEqual(payload["vault_name"], "Reference Vault")
+        self.assertEqual(payload["vault_name"], "cdp-brain")
         self.assertIn("Home", payload["folders"])
         self.assertIn("boiler", payload["tags"])
         self.assertIn("legacy", payload["tags"])
@@ -372,14 +372,14 @@ class TestWebUIServer(unittest.TestCase):
                 st2, _, _ = self._request(
                     "POST",
                     endpoint,
-                    headers={"X-RefVault-Token": "wrong-token"},
+                    headers={"X-CDP-Brain-Token": "wrong-token"},
                     body={},
                 )
                 self.assertEqual(st2, 403)
 
     def test_api_save_txt_legacy_md_and_reindex(self) -> None:
         token = self._get_csrf_token()
-        csrf_headers = {"X-RefVault-Token": token}
+        csrf_headers = {"X-CDP-Brain-Token": token}
 
         # Reject non-text files, brand-new .md files, and _index.md
         st_html, _, _ = self._request(

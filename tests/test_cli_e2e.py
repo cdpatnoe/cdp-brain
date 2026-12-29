@@ -1,4 +1,4 @@
-"""End-to-end CLI integration tests across Phases 1–4 (`vault` subcommands)."""
+"""End-to-end CLI integration tests across Phases 1–4 (`cdp-brain` subcommands)."""
 
 from __future__ import annotations
 
@@ -9,14 +9,14 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from refvault.cli import main
+from cdp_brain.cli import main
 
 
 class TestCLIEndToEnd(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.vault_dir = self.root / "Reference Vault"
+        self.vault_dir = self.root / "cdp-brain"
         self.db_path = self.root / "state" / "index.db"
         self.config_path = self.root / "config" / "config.toml"
 
@@ -37,7 +37,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             ["init", "--vault", str(self.vault_dir), "--db", str(self.db_path), *cfg]
         )
         self.assertEqual(rc, 0, err)
-        self.assertIn("Initialized Reference Vault", out)
+        self.assertIn("Initialized cdp-brain", out)
         self.assertTrue((self.vault_dir / "README.txt").is_file())
 
         # 2. add (writes headerless .txt with inline #tags)

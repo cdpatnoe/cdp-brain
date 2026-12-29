@@ -1,4 +1,4 @@
-"""Unit tests for Reference Vault Phase 2 (accessible search, capture, and open)."""
+"""Unit tests for cdp-brain Phase 2 (accessible search, capture, and open)."""
 
 from __future__ import annotations
 
@@ -9,17 +9,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from refvault.capture import (
+from cdp_brain.capture import (
     AddResult,
     add_note,
     open_file,
     resolve_open_target,
     sanitize_filename,
 )
-from refvault.db import open_db, search_documents
-from refvault.indexer import INDEX_FILENAME, README_FILENAME, index_vault, init_vault
-from refvault.parsers import parse_plain_text
-from refvault.search import find_documents, format_search_results, sanitize_fts_query
+from cdp_brain.db import open_db, search_documents
+from cdp_brain.indexer import INDEX_FILENAME, README_FILENAME, index_vault, init_vault
+from cdp_brain.parsers import parse_plain_text
+from cdp_brain.search import find_documents, format_search_results, sanitize_fts_query
 
 
 def _build_sample_pdf(text: str, title: str | None = None) -> bytes:
@@ -97,7 +97,7 @@ class TestSearchAndFormatting(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.vault_dir = self.root / "Reference Vault"
+        self.vault_dir = self.root / "cdp-brain"
         self.db_path = self.root / "local_state" / "index.db"
         init_vault(self.vault_dir, self.db_path, write_config=False)
 
@@ -312,7 +312,7 @@ class TestCaptureAndOpen(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.vault_dir = self.root / "Reference Vault"
+        self.vault_dir = self.root / "cdp-brain"
         self.db_path = self.root / "local_state" / "index.db"
         self.inbox_dir = self.root / "inbox"
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
@@ -536,21 +536,21 @@ class TestCaptureAndOpen(unittest.TestCase):
     def test_open_file_cross_platform_dry_run_and_spawn(self) -> None:
         target = self.vault_dir / README_FILENAME
 
-        with mock.patch("refvault.capture.sys.platform", "darwin"):
+        with mock.patch("cdp_brain.capture.sys.platform", "darwin"):
             cmd = open_file(target, dry_run=True)
             self.assertEqual(cmd, ["open", str(target.resolve())])
-            with mock.patch("refvault.capture.subprocess.Popen") as mock_popen:
+            with mock.patch("cdp_brain.capture.subprocess.Popen") as mock_popen:
                 open_file(target, dry_run=False)
                 mock_popen.assert_called_once_with(["open", str(target.resolve())], shell=False)
 
-        with mock.patch("refvault.capture.sys.platform", "linux"):
+        with mock.patch("cdp_brain.capture.sys.platform", "linux"):
             cmd = open_file(target, dry_run=True)
             self.assertEqual(cmd, ["xdg-open", str(target.resolve())])
-            with mock.patch("refvault.capture.subprocess.Popen") as mock_popen:
+            with mock.patch("cdp_brain.capture.subprocess.Popen") as mock_popen:
                 open_file(target, dry_run=False)
                 mock_popen.assert_called_once_with(["xdg-open", str(target.resolve())], shell=False)
 
-        with mock.patch("refvault.capture.sys.platform", "win32"):
+        with mock.patch("cdp_brain.capture.sys.platform", "win32"):
             cmd = open_file(target, dry_run=True)
             self.assertEqual(cmd, ["startfile", str(target.resolve())])
             fake_startfile = mock.Mock()

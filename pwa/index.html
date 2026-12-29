@@ -6,10 +6,10 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#1d4ed8" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0b1120" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="Offline-first personal reference vault for plain-text notes, PDFs, and optional Google Drive sync.">
+  <meta name="description" content="Offline-first personal brain for plain-text notes, PDFs, images, and optional Google Drive sync.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <title>Reference Vault — Offline Notes &amp; Search</title>
+  <title>cdp-brain — Offline Notes &amp; Search</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="apple-touch-icon" href="./icon-192.png">
@@ -21,7 +21,7 @@
     <div class="header-inner">
       <div class="brand-group">
         <div class="brand-title-row">
-          <h1 id="vault-heading" class="vault-title">Reference Vault</h1>
+          <h1 id="vault-heading" class="vault-title">cdp-brain</h1>
           <span id="connection-pill" class="status-pill status-pill-local">
             <svg class="status-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
               <circle cx="8" cy="8" r="5" fill="currentColor"></circle>
@@ -219,7 +219,7 @@
   </main>
 
   <footer class="app-footer">
-    <p>Reference Vault PWA • v0.6.0 • Offline-First • Zero Backend</p>
+    <p>cdp-brain PWA • v0.7.0 • Offline-First • Zero Backend</p>
     <p class="footer-note">
       Keep passwords, recovery codes, and sensitive government IDs in a dedicated password manager.
     </p>
@@ -357,7 +357,7 @@
           <div class="field">
             <label for="vault-folder-name-input">Drive vault folder name</label>
             <p id="vault-folder-hint" class="field-hint">
-              Notes sync as plain-text <code>.txt</code> files — Google Drive never converts <code>.txt</code> files to Google Docs.
+              Default folder is <code>cdp-brain</code> (or set it to an existing Drive folder like <code>Reference Vault</code>). Notes sync as plain-text <code>.txt</code> files — Google Drive never converts <code>.txt</code> files to Google Docs.
             </p>
             <input
               id="vault-folder-name-input"
@@ -365,7 +365,7 @@
               type="text"
               autocomplete="off"
               aria-describedby="vault-folder-hint"
-              value="Reference Vault"
+              value="cdp-brain"
             >
           </div>
 
@@ -400,7 +400,7 @@
           </summary>
           <div class="setup-details-body">
             <p>
-              Reference Vault has no backend server. Creating your own free personal OAuth Client ID lets your browser talk directly to your own Google Drive folder.
+              cdp-brain has no backend server. Creating your own free personal OAuth Client ID lets your browser talk directly to your own Google Drive folder.
             </p>
             <ol class="setup-steps">
               <li>Open Google Cloud Console and create a personal project (no billing account required).</li>
@@ -410,7 +410,7 @@
               <li>
                 Under <strong>Authorized JavaScript origins</strong>, add:
                 <code id="origin-display">https://cdpatnoe.github.io</code>
-                <span id="pages-origin-note"> (and <code>https://cdpatnoe.github.io</code> when deployed on GitHub Pages)</span>.
+                <span id="pages-origin-note"> (and <code>https://cdpatnoe.github.io</code> when deployed at <code>https://cdpatnoe.github.io/cdp-brain/</code>)</span>.
               </li>
               <li>Copy the generated Client ID and paste it into the <strong>Google OAuth Client ID</strong> field above, then choose <strong>Connect Google Drive</strong>.</li>
             </ol>

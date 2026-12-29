@@ -1,12 +1,12 @@
-/* Reference Vault Local Web UI — Safe DOM (textContent only), Accessible State, CSRF-protected API client */
+/* cdp-brain Local Web UI — Safe DOM (textContent only), Accessible State, CSRF-protected API client */
 "use strict";
 
 (() => {
-  const THEME_STORAGE_KEY = "refvault-theme";
+  const THEME_STORAGE_KEY = "cdp-brain-theme";
 
   const state = {
     csrfToken: "",
-    vaultName: "Reference Vault",
+    vaultName: "cdp-brain",
     folders: [],
     tags: [],
     results: [],
@@ -157,7 +157,7 @@
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
-        "X-RefVault-Token": state.csrfToken,
+        "X-CDP-Brain-Token": state.csrfToken,
       },
       body: JSON.stringify(payload || {}),
     });
@@ -395,7 +395,7 @@
   async function loadMeta() {
     const meta = await apiGet("/api/meta");
     state.csrfToken = meta.csrf_token || "";
-    state.vaultName = meta.vault_name || "Reference Vault";
+    state.vaultName = meta.vault_name || "cdp-brain";
     state.folders = Array.isArray(meta.folders) ? meta.folders : [];
     state.tags = Array.isArray(meta.tags) ? meta.tags : [];
 

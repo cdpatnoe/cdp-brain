@@ -1,4 +1,4 @@
-"""Fast note/attachment capture and cross-platform file launching for Reference Vault."""
+"""Fast note/attachment capture and cross-platform file launching for cdp-brain."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from refvault.config import is_path_inside
-from refvault.indexer import IndexStats, index_vault
-from refvault.parsers import extract_inline_tags
-from refvault.search import find_documents
+from cdp_brain.config import is_path_inside
+from cdp_brain.indexer import IndexStats, index_vault
+from cdp_brain.parsers import extract_inline_tags
+from cdp_brain.search import find_documents
 
 _UNSAFE_FILENAME_RE = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]+')
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -218,7 +218,7 @@ def add_note(
       frontmatter) with optional inline ``#tags``.
     - Raises :class:`FileExistsError` rather than silently overwriting existing files
       unless ``overwrite=True``.
-    - Runs :func:`refvault.indexer.index_vault` so SQLite FTS5 and ``_index.md``
+    - Runs :func:`cdp_brain.indexer.index_vault` so SQLite FTS5 and ``_index.md``
       immediately reflect the new item.
     """
     clean_title = _single_line(title)

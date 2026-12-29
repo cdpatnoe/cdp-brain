@@ -8,7 +8,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from refvault.db import SearchHit, list_documents, open_db, search_documents
+from cdp_brain.db import SearchHit, list_documents, open_db, search_documents
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -108,7 +108,7 @@ def find_documents(
     """Search indexed vault documents via FTS5 or browse by folder/tag.
 
     When ``query.strip()`` is non-empty, executes a sanitized SQLite FTS5 query
-    using :func:`refvault.db.search_documents`. When ``query`` is empty or
+    using :func:`cdp_brain.db.search_documents`. When ``query`` is empty or
     whitespace-only, lists indexed documents filtered by ``folder`` and/or
     ``tag`` in deterministic order.
     """

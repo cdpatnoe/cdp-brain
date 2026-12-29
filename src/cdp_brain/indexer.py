@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from refvault.config import STARTER_FOLDERS, VaultConfig, is_path_inside, save_config
-from refvault.db import (
+from cdp_brain.config import STARTER_FOLDERS, VaultConfig, is_path_inside, save_config
+from cdp_brain.db import (
     DocumentRow,
     delete_documents,
     get_fingerprints,
@@ -17,7 +17,7 @@ from refvault.db import (
     open_db,
     upsert_document,
 )
-from refvault.parsers import SUPPORTED_EXTENSIONS, parse_file
+from cdp_brain.parsers import SUPPORTED_EXTENSIONS, parse_file
 
 INDEX_FILENAME = "_index.md"
 README_FILENAME = "README.txt"
@@ -25,7 +25,7 @@ LEGACY_README_FILENAME = "README.md"
 
 _IGNORED_FILENAMES = frozenset({INDEX_FILENAME, "desktop.ini", "Thumbs.db", "Icon\r"})
 
-STARTER_README_CONTENT = """Reference Vault is a lightweight, offline-first Evernote replacement built on plain .txt notes, PDFs, and images in Google Drive — fast to search, zero database bloat, and minimal energy overhead.
+STARTER_README_CONTENT = """cdp-brain is a lightweight, offline-first personal reference vault built on plain .txt notes, PDFs, and images in Google Drive — fast to search, zero database bloat, and minimal energy overhead.
 
 Structure:
 - Personal IDs/ — Non-secret reference numbers, memberships, cards (keep highly sensitive government IDs and passwords in a dedicated password manager instead).
@@ -37,7 +37,7 @@ Conventions:
 1. Filename is the title: use clear names like Boiler Manual Notes.txt or Boiler Manual 2025.pdf — never opaque UUIDs.
 2. Folder is the category, and the file modified date is the updated date — zero YAML headers needed.
 3. Optional inline tags: add #tags anywhere in a note for quick filtering.
-4. Single-read index: run vault index after adding or editing files to update the local SQLite FTS5 index and regenerate _index.md.
+4. Single-read index: run cdp-brain index after adding or editing files to update the local SQLite FTS5 index and regenerate _index.md.
 
 #guide #setup
 """
@@ -85,7 +85,7 @@ def _format_tags_cell(tags: tuple[str, ...]) -> str:
 def render_index_markdown(rows: list[DocumentRow]) -> str:
     """Render a compact, deterministic root `_index.md` lookup table."""
     lines = [
-        "# Reference Vault — Index",
+        "# cdp-brain — Index",
         "",
         "Read this single file first for instant, low-overhead lookups before opening individual notes or PDFs.",
         "",
@@ -154,7 +154,7 @@ def init_vault(
     if is_path_inside(db_path, vault_path):
         warnings.append(
             f"SQLite index ({db_path}) is inside the vault ({vault_path}); "
-            "keep it outside Google Drive (e.g. ~/.local/share/refvault/index.db) "
+            "keep it outside Google Drive (e.g. ~/.local/share/cdp-brain/index.db) "
             "to avoid sync churn."
         )
 

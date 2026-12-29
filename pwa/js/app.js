@@ -1,4 +1,4 @@
-/* Reference Vault Offline-First PWA — Accessible UI Controller, IndexedDB & Drive Sync */
+/* cdp-brain Offline-First PWA — Accessible UI Controller, IndexedDB & Drive Sync */
 
 import {
   extractSummary,
@@ -43,7 +43,7 @@ import { exportVaultAsZip } from "./zipExport.js";
 const DEFAULT_FOLDERS = ["/", "Home", "Personal IDs", "Taxes", "Travel"];
 const IMAGE_FORMATS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]);
 const TEXT_FORMATS = new Set([".txt", ".md", ".markdown"]);
-const SHARE_INBOX_CACHE = "refvault-share-inbox-v1";
+const SHARE_INBOX_CACHE = "cdp-brain-share-inbox-v1";
 
 const state = {
   docs: [],
@@ -693,7 +693,7 @@ function clearReaderView() {
   exitEditMode();
 
   els.readerHeading.textContent = "Select a document";
-  document.title = "Reference Vault — Offline Notes & Search";
+  document.title = "cdp-brain — Offline Notes & Search";
   els.docMeta.textContent = "";
   els.docMeta.hidden = true;
   els.readerActions.hidden = true;
@@ -714,7 +714,7 @@ async function renderDocumentView(doc) {
 
   const title = doc.title || getTitleFromRelPath(doc.relPath) || doc.relPath;
   els.readerHeading.textContent = title;
-  document.title = `${title} | Reference Vault`;
+  document.title = `${title} | cdp-brain`;
 
   // Build metadata strip safely with DOM nodes
   els.docMeta.textContent = "";
@@ -1333,7 +1333,7 @@ async function handleCreateNote(event) {
 function populateSettingsForm() {
   state.settings = loadSettings();
   els.googleClientIdInput.value = state.settings.googleClientId || "";
-  els.vaultFolderNameInput.value = state.settings.vaultFolderName || "Reference Vault";
+  els.vaultFolderNameInput.value = state.settings.vaultFolderName || "cdp-brain";
   els.syncIndexCheckbox.checked = state.settings.syncIndexMd !== false;
   updateConnectionStatus();
 }
@@ -1359,10 +1359,10 @@ function closeSettingsDialog() {
 
 function persistSettingsFromForm() {
   const googleClientId = els.googleClientIdInput.value.trim();
-  const vaultFolderName = els.vaultFolderNameInput.value.trim() || "Reference Vault";
+  const vaultFolderName = els.vaultFolderNameInput.value.trim() || "cdp-brain";
   const syncIndexMd = Boolean(els.syncIndexCheckbox.checked);
 
-  const folderChanged = vaultFolderName !== (state.settings.vaultFolderName || "Reference Vault");
+  const folderChanged = vaultFolderName !== (state.settings.vaultFolderName || "cdp-brain");
   const patch = {
     googleClientId,
     vaultFolderName,
@@ -1439,7 +1439,7 @@ async function handleSyncDrive({ forceFullSync = false } = {}) {
 
   try {
     const result = await syncWithGoogleDrive({
-      folderName: state.settings.vaultFolderName || "Reference Vault",
+      folderName: state.settings.vaultFolderName || "cdp-brain",
       folderId: state.settings.vaultFolderId || "",
       syncIndexMd: state.settings.syncIndexMd !== false,
       forceFullSync: Boolean(forceFullSync),
@@ -1522,7 +1522,7 @@ async function handleExportZip() {
       getBlob,
       includeIndexMd: true,
     });
-    const filename = res?.filename || `reference-vault-${todayIsoDate()}.zip`;
+    const filename = res?.filename || `cdp-brain-${todayIsoDate()}.zip`;
     const fileCount = Number(res?.fileCount || 0);
     const bytes = res?.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res?.bytes || []);
     const zipBlob = new Blob([bytes], { type: "application/zip" });
@@ -1543,7 +1543,7 @@ async function handleExportBackup() {
   try {
     const exported = await exportVaultBackup();
     const jsonText = typeof exported === "string" ? exported : JSON.stringify(exported, null, 2);
-    const filename = `reference-vault-backup-${todayIsoDate()}.json`;
+    const filename = `cdp-brain-backup-${todayIsoDate()}.json`;
     triggerFileDownload(filename, jsonText, "application/json;charset=utf-8");
     showInlineInfo(els.settingsFeedback, `Exported offline backup to ${filename}.`);
     announce(`Exported offline backup to ${filename}`);

@@ -236,6 +236,7 @@ test('renderIndexMarkdown outputs exact header, deterministic sort, and pipe esc
   ]);
 
   const lines = indexMd.split('\n');
+  assert.equal(lines[0], '# cdp-brain — Index');
   assert.ok(lines.includes('| Title | Folder | Tags | Format | Updated | Summary |'));
   const dataRows = lines.filter(
     (l) => l.startsWith('| ') && !l.startsWith('| Title ') && !l.startsWith('| :---')
@@ -455,10 +456,10 @@ test('searchDocuments ranks title/tag matches higher, supports phrases, PDF text
 
 test('extractPdfTextFromBuffer extracts uncompressed and FlateDecode PDFs and never throws on bad inputs', async () => {
   const uncompressedPdf = buildMinimalPdfBuffer(
-    'BT /F1 12 Tf 72 720 Td (Hello Reference Vault \\(PDF\\)) Tj 0 -16 Td [(Euro) -150 (star)] TJ ET'
+    'BT /F1 12 Tf 72 720 Td (Hello cdp-brain \\(PDF\\)) Tj 0 -16 Td [(Euro) -150 (star)] TJ ET'
   );
   const text1 = await extractPdfTextFromBuffer(uncompressedPdf);
-  assert.match(text1, /Hello Reference Vault \(PDF\)/);
+  assert.match(text1, /Hello cdp-brain \(PDF\)/);
   assert.match(text1, /Euro star/);
 
   const flatePdf = await buildFlatePdfBuffer(
@@ -486,14 +487,47 @@ test('extractPdfTextFromBuffer extracts uncompressed and FlateDecode PDFs and ne
 test('storage defaults format to .txt, never persists OAuth tokens, and roundtrips backups', async () => {
   _resetInMemoryStorageForTests();
 
+  // Default folder is cdp-brain
+  assert.equal(loadSettings().vaultFolderName, 'cdp-brain');
+
+  // Verify seamless legacy settings migration from refvault_pwa_settings_v1 -> cdp_brain_settings_v1
+  const mockStore = new Map([
+    [
+      'refvault_pwa_settings_v1',
+      JSON.stringify({
+        googleClientId: 'legacy-client.apps.googleusercontent.com',
+        vaultFolderName: 'Reference Vault',
+        theme: 'dark',
+        accessToken: 'SHOULD_NOT_MIGRATE',
+      }),
+    ],
+  ]);
+  const prevLocalStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (mockStore.has(k) ? mockStore.get(k) : null),
+    setItem: (k, v) => mockStore.set(k, String(v)),
+  };
+  try {
+    const migrated = loadSettings();
+    assert.equal(migrated.googleClientId, 'legacy-client.apps.googleusercontent.com');
+    assert.equal(migrated.vaultFolderName, 'Reference Vault');
+    assert.equal(migrated.theme, 'dark');
+    assert.equal('accessToken' in migrated, false);
+    assert.ok(mockStore.has('cdp_brain_settings_v1'));
+    assert.equal(mockStore.get('cdp_brain_settings_v1').includes('SHOULD_NOT_MIGRATE'), false);
+  } finally {
+    globalThis.localStorage = prevLocalStorage;
+  }
+
   const saved = saveSettings({
     googleClientId: '12345-test.apps.googleusercontent.com',
-    vaultFolderName: 'Reference Vault',
+    vaultFolderName: 'cdp-brain',
     theme: 'dark',
     accessToken: 'SHOULD_NEVER_BE_STORED',
     token: 'ALSO_NEVER_STORED',
   });
   assert.equal(saved.googleClientId, '12345-test.apps.googleusercontent.com');
+  assert.equal(saved.vaultFolderName, 'cdp-brain');
   assert.equal(saved.theme, 'dark');
   assert.equal('accessToken' in saved, false);
   assert.equal('token' in loadSettings(), false);
@@ -665,7 +699,7 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
       const q = u.searchParams.get('q') || '';
       if (q.includes("mimeType = 'application/vnd.google-apps.folder'")) {
         return makeResponse({
-          jsonData: { files: [{ id: driveState.rootId, name: 'Reference Vault' }] },
+          jsonData: { files: [{ id: driveState.rootId, name: 'cdp-brain' }] },
         });
       }
       const parentMatch = /'([^']+)' in parents/.exec(q);
@@ -680,7 +714,7 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
       return makeResponse({
         jsonData: {
           id: driveState.rootId,
-          name: 'Reference Vault',
+          name: 'cdp-brain',
           mimeType: 'application/vnd.google-apps.folder',
           trashed: false,
         },
@@ -742,7 +776,7 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
 
   // --- Pass 1: Initial pull ---
   const res1 = await syncWithGoogleDrive({
-    folderName: 'Reference Vault',
+    folderName: 'cdp-brain',
     syncIndexMd: true,
     fetchImpl: mockFetch,
     tokenOverride: 'test-token-123',
@@ -783,7 +817,7 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
   driveState.uploads.length = 0;
 
   const res2 = await syncWithGoogleDrive({
-    folderName: 'Reference Vault',
+    folderName: 'cdp-brain',
     folderId: res1.folderId,
     syncIndexMd: false,
     fetchImpl: mockFetch,
@@ -823,7 +857,7 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
   driveState.createdFolders.length = 0;
 
   const res3 = await syncWithGoogleDrive({
-    folderName: 'Reference Vault',
+    folderName: 'cdp-brain',
     folderId: res1.folderId,
     syncIndexMd: true,
     allowSensitive: false,
@@ -840,7 +874,7 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
   // Verify uploaded .txt note used genuine text/plain multipart/related with ZERO YAML frontmatter
   const txtUpload = driveState.uploads.find((u) => String(u.body).includes('Train Times.txt'));
   assert.ok(txtUpload, 'Expected Train Times.txt upload');
-  assert.match(txtUpload.contentType, /^multipart\/related; boundary=/);
+  assert.match(txtUpload.contentType, /^multipart\/related; boundary=cdp_brain_boundary_/);
   assert.ok(String(txtUpload.body).includes('"mimeType":"text/plain"'));
   assert.ok(String(txtUpload.body).includes('Content-Type: text/plain; charset=UTF-8'));
   assert.equal(String(txtUpload.body).includes('google-apps.document'), false);
@@ -862,6 +896,7 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
   assert.ok(indexUpload, 'Expected _index.md upload');
   assert.equal(indexUpload.method, 'PATCH');
   assert.equal(indexUpload.id, 'file-index-1');
+  assert.ok(String(indexUpload.body).includes('# cdp-brain — Index'));
   assert.ok(
     String(indexUpload.body).includes('| Title | Folder | Tags | Format | Updated | Summary |')
   );
@@ -869,7 +904,7 @@ test('syncWithGoogleDrive performs plain .txt pull, Google Doc text/plain export
   // --- Pass 4: Explicit allowSensitive: true uploads the blocked note as text/plain ---
   driveState.uploads.length = 0;
   const res4 = await syncWithGoogleDrive({
-    folderName: 'Reference Vault',
+    folderName: 'cdp-brain',
     folderId: res1.folderId,
     syncIndexMd: false,
     allowSensitive: true,
@@ -1137,7 +1172,7 @@ test('buildZipArchive & exportVaultAsZip compute accurate CRC-32, set UTF-8 flag
     includeIndexMd: true,
   });
   assert.equal(exported.fileCount, 4); // README.txt, Home/Boiler — Café.txt, Home/Warranty.pdf, _index.md
-  assert.match(exported.filename, /^reference-vault-\d{4}-\d{2}-\d{2}\.zip$/);
+  assert.match(exported.filename, /^cdp-brain-\d{4}-\d{2}-\d{2}\.zip$/);
 
   const entries = await readZipEntries(exported.bytes);
   const byPath = new Map(entries.map((e) => [e.path, e.bytes]));
@@ -1150,6 +1185,7 @@ test('buildZipArchive & exportVaultAsZip compute accurate CRC-32, set UTF-8 flag
   assert.deepEqual(Array.from(byPath.get('Home/Warranty.pdf')), Array.from(pdfBytes));
 
   const indexText = new TextDecoder().decode(byPath.get('_index.md'));
+  assert.ok(indexText.includes('# cdp-brain — Index'));
   assert.ok(indexText.includes('| Title | Folder | Tags | Format | Updated | Summary |'));
   assert.ok(indexText.includes('Boiler — Café'));
   assert.ok(indexText.includes('Warranty'));
@@ -1367,7 +1403,7 @@ test('syncWithGoogleDrive handles queued deletions (trash), in-place rename/move
     if (method === 'GET' && u.pathname === '/drive/v3/files') {
       const q = u.searchParams.get('q') || '';
       if (q.includes("mimeType = 'application/vnd.google-apps.folder'")) {
-        return jsonResp({ files: [{ id: mockDrive.rootId, name: 'Reference Vault' }] });
+        return jsonResp({ files: [{ id: mockDrive.rootId, name: 'cdp-brain' }] });
       }
       const m = /'([^']+)' in parents/.exec(q);
       return jsonResp({ files: mockDrive.filesByParent[m?.[1]] || [] });
@@ -1376,7 +1412,7 @@ test('syncWithGoogleDrive handles queued deletions (trash), in-place rename/move
     if (method === 'GET' && u.pathname === `/drive/v3/files/${mockDrive.rootId}`) {
       return jsonResp({
         id: mockDrive.rootId,
-        name: 'Reference Vault',
+        name: 'cdp-brain',
         mimeType: 'application/vnd.google-apps.folder',
         trashed: false,
       });
@@ -1464,7 +1500,7 @@ test('syncWithGoogleDrive handles queued deletions (trash), in-place rename/move
 
   // Initial pull of all 4 Drive docs
   const initRes = await syncWithGoogleDrive({
-    folderName: 'Reference Vault',
+    folderName: 'cdp-brain',
     syncIndexMd: false,
     fetchImpl: mockFetch,
     tokenOverride: 'tok-v060',
@@ -1485,7 +1521,7 @@ test('syncWithGoogleDrive handles queued deletions (trash), in-place rename/move
   mockDrive.downloads.length = 0;
 
   const syncRes = await syncWithGoogleDrive({
-    folderName: 'Reference Vault',
+    folderName: 'cdp-brain',
     folderId: initRes.folderId,
     syncIndexMd: false,
     fetchImpl: mockFetch,
@@ -1544,7 +1580,7 @@ test('syncWithGoogleDrive handles queued deletions (trash), in-place rename/move
   // For this test we also block uploading by keeping Draft Note clean or letting it push cleanly;
   // check that dirty README was NOT overwritten by Drive pull during forceFullSync!
   const fullRes = await syncWithGoogleDrive({
-    folderName: 'Reference Vault',
+    folderName: 'cdp-brain',
     folderId: initRes.folderId,
     syncIndexMd: false,
     forceFullSync: true,

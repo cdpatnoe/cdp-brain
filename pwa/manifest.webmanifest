@@ -1,7 +1,7 @@
 {
-  "name": "Reference Vault",
-  "short_name": "RefVault",
-  "description": "Offline-first accessible personal reference vault for plain-text notes, PDFs, and optional Google Drive sync.",
+  "name": "cdp-brain",
+  "short_name": "cdp-brain",
+  "description": "Offline-first personal brain for plain-text notes, PDFs, images, and optional Google Drive sync.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -1,6 +1,6 @@
-/* Reference Vault Offline-First PWA Service Worker */
-const CACHE_NAME = "refvault-pwa-v4";
-const SHARE_INBOX_CACHE = "refvault-share-inbox-v1";
+/* cdp-brain Offline-First PWA Service Worker */
+const CACHE_NAME = "cdp-brain-pwa-v5";
+const SHARE_INBOX_CACHE = "cdp-brain-share-inbox-v1";
 
 const APP_SHELL_ASSETS = [
   "./",

@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "refvault"
-version = "0.6.0"
-description = "Lightweight, offline-first personal reference vault for plain .txt notes and PDFs (SQLite FTS5 CLI + accessible PWA)."
+name = "cdp-brain"
+version = "0.7.0"
+description = "cdp-brain — lightweight, offline-first personal brain for plain .txt notes and PDFs (SQLite FTS5 CLI + accessible PWA)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,10 +13,11 @@ dependencies = [
 ]
 
 [project.scripts]
-vault = "refvault.cli:main"
+cdp-brain = "cdp_brain.cli:main"
+brain = "cdp_brain.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-refvault = ["static/*"]
+cdp_brain = ["static/*"]

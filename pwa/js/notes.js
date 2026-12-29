@@ -1,6 +1,6 @@
 /**
  * Ultra-minimal plain-text note parser, inline `#tag` extractor, summary
- * extractor, and deterministic `_index.md` generator for Reference Vault PWA.
+ * extractor, and deterministic `_index.md` generator for cdp-brain PWA.
  *
  * Option 2 convention:
  * - Filename (without extension) = title
@@ -228,7 +228,7 @@ function compareDocsForIndex(a, b) {
 
 /**
  * Render a deterministic, single-read `_index.md` lookup table matching the
- * Reference Vault indexer format.
+ * cdp-brain indexer format.
  *
  * @param {Array<{ title?: string, folder?: string, tags?: string[], format?: string, fmt?: string, updated?: string, summary?: string, relPath?: string }>} docs
  * @returns {string}
@@ -236,7 +236,7 @@ function compareDocsForIndex(a, b) {
 export function renderIndexMarkdown(docs = []) {
   const sorted = [...(Array.isArray(docs) ? docs : [])].sort(compareDocsForIndex);
   const lines = [
-    '# Reference Vault — Index',
+    '# cdp-brain — Index',
     '',
     'Read this single file first for instant, low-overhead lookups before opening individual notes or PDFs.',
     '',

@@ -1,6 +1,6 @@
-"""Adversarial robustness test suite for Reference Vault Phase 1 core.
+"""Adversarial robustness test suite for cdp-brain Phase 1 core.
 
-Probes `refvault.indexer`, `refvault.db`, `refvault.parsers`, and `refvault.config`
+Probes `cdp_brain.indexer`, `cdp_brain.db`, `cdp_brain.parsers`, and `cdp_brain.config`
 for real-world filesystem, encoding, symlink, sync-noise, incremental-fingerprint,
 and query edge cases.
 """
@@ -16,11 +16,11 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from refvault.cli import main
-from refvault.config import VaultConfig, load_config, save_config
-from refvault.db import list_documents, open_db, search_documents
-from refvault.indexer import INDEX_FILENAME, index_vault, init_vault
-from refvault.parsers import parse_frontmatter, parse_markdown
+from cdp_brain.cli import main
+from cdp_brain.config import VaultConfig, load_config, save_config
+from cdp_brain.db import list_documents, open_db, search_documents
+from cdp_brain.indexer import INDEX_FILENAME, index_vault, init_vault
+from cdp_brain.parsers import parse_frontmatter, parse_markdown
 
 
 def _count_unescaped_pipes(line: str) -> int:
@@ -32,7 +32,7 @@ class TestRobustnessCore(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.vault_dir = self.root / "Reference Vault"
+        self.vault_dir = self.root / "cdp-brain"
         self.db_path = self.root / "state" / "index.db"
         self.config_path = self.root / "config" / "config.toml"
         init_vault(self.vault_dir, self.db_path, config_path=self.config_path)
@@ -444,7 +444,7 @@ class TestRobustnessCore(unittest.TestCase):
         index_path.unlink()
         self.assertFalse(index_path.exists())
 
-        with mock.patch("refvault.indexer.parse_file", side_effect=AssertionError("Should not re-parse")):
+        with mock.patch("cdp_brain.indexer.parse_file", side_effect=AssertionError("Should not re-parse")):
             stats = index_vault(self.vault_dir, self.db_path)
 
         self.assertEqual(stats.added, 0)
@@ -503,7 +503,7 @@ class TestRobustnessCore(unittest.TestCase):
             self.assertGreaterEqual(
                 len(root_hits),
                 1,
-                "BUG in src/refvault/db.py: search_documents(..., folder='/') fails "
+                "BUG in src/cdp_brain/db.py: search_documents(..., folder='/') fails "
                 "because folder.strip('/') produces '' instead of '/'",
             )
             self.assertTrue(all(h.folder == "/" for h in root_hits))

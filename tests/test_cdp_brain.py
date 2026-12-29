@@ -1,4 +1,4 @@
-"""Unit tests for Reference Vault Phase 1 (init, incremental indexing, FTS5, _index.md)."""
+"""Unit tests for cdp-brain Phase 1 (init, incremental indexing, FTS5, _index.md)."""
 
 from __future__ import annotations
 
@@ -10,17 +10,17 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from refvault.cli import main
-from refvault.config import DEFAULT_DB_PATH, STARTER_FOLDERS, load_config
-from refvault.db import list_documents, open_db, search_documents
-from refvault.indexer import (
+from cdp_brain.cli import main
+from cdp_brain.config import DEFAULT_DB_PATH, STARTER_FOLDERS, load_config
+from cdp_brain.db import list_documents, open_db, search_documents
+from cdp_brain.indexer import (
     INDEX_FILENAME,
     LEGACY_README_FILENAME,
     README_FILENAME,
     index_vault,
     init_vault,
 )
-from refvault.parsers import (
+from cdp_brain.parsers import (
     extract_inline_tags,
     parse_frontmatter,
     parse_markdown,
@@ -157,11 +157,11 @@ class TestPlainTextAndLegacyParsers(unittest.TestCase):
         self.assertIn("31 January", body)
 
 
-class TestReferenceVaultPhase1(unittest.TestCase):
+class TestCdpBrainPhase1(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.vault_dir = self.root / "Reference Vault"
+        self.vault_dir = self.root / "cdp-brain"
         self.state_dir = self.root / "local_state"
         self.db_path = self.state_dir / "index.db"
         self.config_path = self.root / "config" / "config.toml"
@@ -245,7 +245,7 @@ class TestReferenceVaultPhase1(unittest.TestCase):
     def test_default_db_path_location(self) -> None:
         self.assertEqual(
             DEFAULT_DB_PATH,
-            Path.home() / ".local" / "share" / "refvault" / "index.db",
+            Path.home() / ".local" / "share" / "cdp-brain" / "index.db",
         )
 
     def test_index_txt_legacy_md_and_pdf_with_fts5_search(self) -> None:
@@ -308,7 +308,7 @@ class TestReferenceVaultPhase1(unittest.TestCase):
         index_mtime_before = index_path.stat().st_mtime_ns
 
         # Second run must skip every unchanged file without invoking parse_file
-        with mock.patch("refvault.indexer.parse_file", side_effect=AssertionError("Should not re-parse")):
+        with mock.patch("cdp_brain.indexer.parse_file", side_effect=AssertionError("Should not re-parse")):
             second = index_vault(self.vault_dir, self.db_path)
 
         self.assertEqual(second.added, 0)
@@ -386,7 +386,7 @@ class TestReferenceVaultPhase1(unittest.TestCase):
                 ]
             )
         self.assertEqual(rc_init, 0)
-        self.assertIn("Initialized Reference Vault", stdout.getvalue())
+        self.assertIn("Initialized cdp-brain", stdout.getvalue())
 
         (self.vault_dir / "Personal IDs" / "Local Library Card.txt").write_text(
             "Card ID: LIB-4242\n#membership\n",

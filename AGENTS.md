@@ -1,16 +1,16 @@
-# Reference Vault (`refvault`) — Versioning, Accessibility & Release Conventions
+# cdp-brain — Versioning, Accessibility & Release Conventions
 
-Follow Semantic Versioning (`MAJOR.MINOR.PATCH`) for `pyproject.toml` (keeping `src/refvault/__init__.py` `__version__` and the `pwa/index.html` footer version badge in sync):
+Follow Semantic Versioning (`MAJOR.MINOR.PATCH`) for `pyproject.toml` (keeping `src/cdp_brain/__init__.py` `__version__` and the `pwa/index.html` footer version badge in sync):
 
-- **Minor (2nd dot, e.g. `0.2.0` → `0.3.0`):** New CLI commands, importers, search/capture capabilities, Web UI or PWA views/controls, offline sync enhancements, or vault metadata features. Reset patch to `0`.
-- **Patch (3rd dot, e.g. `0.3.0` → `0.3.1`):** Bug fixes, parser/indexer robustness fixes, security hardening, CSS/contrast/accessibility fixes, or minor polish.
+- **Minor (2nd dot, e.g. `0.6.0` → `0.7.0`):** New CLI commands, importers, search/capture capabilities, Web UI or PWA views/controls, offline sync enhancements, or vault metadata features. Reset patch to `0`.
+- **Patch (3rd dot, e.g. `0.7.0` → `0.7.1`):** Bug fixes, parser/indexer robustness fixes, security hardening, CSS/contrast/accessibility fixes, or minor polish.
 - **Major (1st dot, e.g. `1.x.x` → `2.0.0`):** Breaking CLI, config, frontmatter/folder convention, IndexedDB/SQLite schema, or sync contract changes.
 
 ## Accessibility Validation Policy
 
 ### Python Local Web UI Validation (`scripts/a11y_audit.py`)
 
-Always validate any Python Web UI (`src/refvault/webui.py`, `src/refvault/static/*`) HTML, CSS, interaction, or DOM-affecting change with **`axe-core`** and a **screen-reader handoff smoke test** (`PYTHONPATH=src python3 scripts/a11y_audit.py`, using Playwright + `node_modules/axe-core/axe.min.js`) across:
+Always validate any Python Web UI (`src/cdp_brain/webui.py`, `src/cdp_brain/static/*`) HTML, CSS, interaction, or DOM-affecting change with **`axe-core`** and a **screen-reader handoff smoke test** (`PYTHONPATH=src python3 scripts/a11y_audit.py`, using Playwright + `node_modules/axe-core/axe.min.js`) across:
 
 - **Standards & themes:** `axe-core` tags `wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, `wcag22aa`, and `best-practice` in both **light and dark** color schemes (`color_scheme="light"` and `"dark"`).
 - **Viewports & touch targets:**
@@ -43,12 +43,12 @@ Always validate any Offline-First PWA (`pwa/*`) HTML, CSS, JS, manifest, service
 - **Screen-reader handoff & PWA basics:**
   - Playwright `aria_snapshot()` and CDP `Accessibility.getFullAXTree` verifying named landmarks, `h1`, controls, and `modal: true` on both open `<dialog>`s.
   - `MutationObserver` on `[aria-live]` confirming polite status announcements fire on search and document open.
-  - Valid `manifest.webmanifest` (`display: standalone`, reachable icons) and `sw.js` served with `200 OK` and `CACHE_NAME`.
+  - Valid `manifest.webmanifest` (`name: "cdp-brain"`, `display: standalone`, reachable icons) and `sw.js` served with `200 OK` and `CACHE_NAME` (`cdp-brain-pwa-v5`).
 - **Manual checks:** Fix all automated violations to `0`, and note manual assistive-technology checks still recommended after major PWA updates (TalkBack on Android Chrome and VoiceOver on macOS Safari/iOS for spoken announcements, Google Drive OAuth flow, and offline install/reload behavior).
 
 ### CLI Screen-Reader Ergonomics
 
-All `vault` CLI output must stay clean and predictable for VoiceOver, NVDA, Orca, and terminal braille displays:
+All `cdp-brain` (alias `brain`) CLI output must stay clean and predictable for VoiceOver, NVDA, Orca, and terminal braille displays:
 
 - **Color handling:** Honor the `NO_COLOR` environment variable (and `--no-color` / plain flags); never convey status, warnings, or errors by color alone.
 - **Plain & structured output:** Provide clean plain-text output by default and structured `--json` output where supported.
@@ -56,9 +56,9 @@ All `vault` CLI output must stay clean and predictable for VoiceOver, NVDA, Orca
 
 ## Release Checklist
 
-1. Bump `version` in `pyproject.toml`, `__version__` in `src/refvault/__init__.py`, and (whenever `pwa/` changes ship) the footer version badge in `pwa/index.html` according to Semantic Versioning above.
-2. Whenever any file under `pwa/` changes, bump `CACHE_NAME` in `pwa/sw.js` (e.g., `refvault-pwa-v1` → `refvault-pwa-v2`) so returning offline/installed Android and macOS PWA clients immediately refresh to the new build.
-3. Run the matching verification suite before committing or pushing to `main` (pushes to `main` auto-deploy `./pwa` to GitHub Pages via `.github/workflows/deploy-pages.yml`):
+1. Bump `version` in `pyproject.toml`, `__version__` in `src/cdp_brain/__init__.py`, and (whenever `pwa/` changes ship) the footer version badge in `pwa/index.html` according to Semantic Versioning above.
+2. Whenever any file under `pwa/` changes, bump `CACHE_NAME` in `pwa/sw.js` (currently `cdp-brain-pwa-v5`; bump e.g. `cdp-brain-pwa-v5` → `cdp-brain-pwa-v6`) so returning offline/installed Android and macOS PWA clients immediately refresh to the new build.
+3. Run the matching verification suite before committing or pushing to `main` (pushes to `main` auto-deploy `./pwa` to GitHub Pages at `https://cdpatnoe.github.io/cdp-brain/` via `.github/workflows/deploy-pages.yml`):
    - **Python Web UI / HTML / CSS / interaction / DOM-affecting changes:**
      ```bash
      PYTHONPATH=src python3 -m unittest discover -s tests -v

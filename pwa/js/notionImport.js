@@ -1,5 +1,5 @@
 /**
- * Client-only Notion export importer (.zip or unzipped folder) for Reference Vault PWA.
+ * Client-only Notion export importer (.zip or unzipped folder) for cdp-brain PWA.
  *
  * Converts Notion Markdown + CSV exports into ultra-minimal headerless plain `.txt`
  * notes with inline `#tags`, copies original `.pdf` and image attachments beside

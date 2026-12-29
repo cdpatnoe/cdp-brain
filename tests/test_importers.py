@@ -1,4 +1,4 @@
-"""Unit tests for Reference Vault Phase 3 (privacy scanner, Notion & Evernote importers)."""
+"""Unit tests for cdp-brain Phase 3 (privacy scanner, Notion & Evernote importers)."""
 
 from __future__ import annotations
 
@@ -9,16 +9,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from refvault.db import open_db, search_documents
-from refvault.importers import (
+from cdp_brain.db import open_db, search_documents
+from cdp_brain.importers import (
     format_import_report,
     import_enex,
     import_notion,
     strip_notion_uuid,
 )
-from refvault.indexer import INDEX_FILENAME
-from refvault.parsers import parse_plain_text
-from refvault.privacy import REDACTED_TOKEN, scan_sensitive
+from cdp_brain.indexer import INDEX_FILENAME
+from cdp_brain.parsers import parse_plain_text
+from cdp_brain.privacy import REDACTED_TOKEN, scan_sensitive
 
 
 def _build_sample_pdf(text: str, title: str | None = None) -> bytes:
@@ -155,7 +155,7 @@ class TestNotionImporter(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.export_dir = self.root / "notion_export"
-        self.vault_dir = self.root / "Reference Vault"
+        self.vault_dir = self.root / "cdp-brain"
         self.db_path = self.root / "local_state" / "index.db"
 
     def tearDown(self) -> None:
@@ -337,7 +337,7 @@ class TestEvernoteEnexImporter(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.vault_dir = self.root / "Reference Vault"
+        self.vault_dir = self.root / "cdp-brain"
         self.db_path = self.root / "local_state" / "index.db"
 
     def tearDown(self) -> None:

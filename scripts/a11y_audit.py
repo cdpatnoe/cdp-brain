@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Automated accessibility & screen-reader handoff audit for Reference Vault Web UI.
+"""Automated accessibility & screen-reader handoff audit for cdp-brain Web UI.
 
-Spins up `refvault.webui.create_server` on an ephemeral `127.0.0.1:0` port against
+Spins up `cdp_brain.webui.create_server` on an ephemeral `127.0.0.1:0` port against
 a temporary populated vault (headerless `.txt` notes with inline `#tags`, a legacy
 `.md` note, and a generated sample PDF) and validates:
   - axe-core WCAG 2.0 / 2.1 / 2.2 Level A, AA, and best-practice tags
@@ -86,9 +86,9 @@ def _build_sample_pdf(text: str, title: str | None = None) -> bytes:
 
 def _create_populated_temp_vault(root: Path) -> tuple[Path, Path]:
     """Create and index a sample vault with plain .txt notes, inline #tags, a legacy .md, and a PDF."""
-    from refvault.indexer import index_vault, init_vault
+    from cdp_brain.indexer import index_vault, init_vault
 
-    vault_dir = root / "Reference Vault"
+    vault_dir = root / "cdp-brain"
     db_path = root / "state" / "index.db"
     init_vault(vault_dir, db_path, write_config=False)
 
@@ -138,8 +138,8 @@ def _create_populated_temp_vault(root: Path) -> tuple[Path, Path]:
 
 
 def _start_webui_server(vault_dir: Path, db_path: Path):
-    """Start `refvault.webui.create_server` on an ephemeral loopback port."""
-    from refvault.webui import create_server
+    """Start `cdp_brain.webui.create_server` on an ephemeral loopback port."""
+    from cdp_brain.webui import create_server
 
     server = create_server(vault_dir, db_path, host="127.0.0.1", port=0)
     port = server.server_address[1]
@@ -433,7 +433,7 @@ def main() -> None:
     incomplete: list[dict] = []
     extra_issues: list[tuple[str, object]] = []
 
-    with tempfile.TemporaryDirectory(prefix="refvault_a11y_") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="cdp_brain_a11y_") as tmp_str:
         vault_dir, db_path = _create_populated_temp_vault(Path(tmp_str))
         server, base_url = _start_webui_server(vault_dir, db_path)
 

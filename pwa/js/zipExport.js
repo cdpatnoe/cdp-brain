@@ -1,6 +1,6 @@
 /**
  * Zero-dependency pure-JS ZIP archive builder (STORE method 0 with standard
- * IEEE 802.3 CRC-32 and UTF-8 filename flag bit 11) and Reference Vault ZIP
+ * IEEE 802.3 CRC-32 and UTF-8 filename flag bit 11) and cdp-brain ZIP
  * exporter.
  *
  * Produces standard PKZIP archives compatible with macOS Finder, Android Files,
@@ -275,6 +275,6 @@ export async function exportVaultAsZip({
   return {
     bytes,
     fileCount: entries.length,
-    filename: `reference-vault-${dateStamp}.zip`,
+    filename: `cdp-brain-${dateStamp}.zip`,
   };
 }

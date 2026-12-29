@@ -1,5 +1,5 @@
 /**
- * Client-only Google Drive v3 incremental sync for Reference Vault PWA.
+ * Client-only Google Drive v3 incremental sync for cdp-brain PWA.
  *
  * Security & privacy invariants:
  * - OAuth access token lives strictly in JS memory (`accessToken`,
@@ -7,7 +7,7 @@
  * - Google Identity Services (`https://accounts.google.com/gsi/client`) is
  *   lazy-loaded ONLY when `connectGoogleDrive(clientId)` is explicitly called.
  * - All Drive reads and writes are strictly scoped to the resolved
- *   `Reference Vault` folder ID and its descendants.
+ *   `cdp-brain` folder ID and its descendants.
  * - Dirty local notes are scanned with `scanSensitive()` before upload; flagged
  *   notes are blocked unless `allowSensitive === true`.
  * - Plain-text `.txt` notes are uploaded as genuine raw `text/plain`
@@ -311,7 +311,7 @@ async function resolveVaultFolderId(fetchImpl, token, folderName, folderId) {
     }
   }
 
-  const safeName = escapeDriveQueryLiteral(folderName || 'Reference Vault');
+  const safeName = escapeDriveQueryLiteral(folderName || 'cdp-brain');
   const q = `mimeType = '${FOLDER_MIME}' and name = '${safeName}' and trashed = false`;
   const params = new URLSearchParams({
     q,
@@ -327,7 +327,7 @@ async function resolveVaultFolderId(fetchImpl, token, folderName, folderId) {
     return searchRes.files[0].id;
   }
 
-  return createDriveFolder(fetchImpl, token, folderName || 'Reference Vault');
+  return createDriveFolder(fetchImpl, token, folderName || 'cdp-brain');
 }
 
 async function listFolderChildren(fetchImpl, token, parentId) {
@@ -379,7 +379,7 @@ async function uploadMultipartText(
   token,
   { fileId = '', name, parentId, oldParentId = '', mimeType, content }
 ) {
-  const boundary = `refvault_boundary_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const boundary = `cdp_brain_boundary_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const isUpdate = Boolean(fileId);
   const metadata = isUpdate
     ? { name, mimeType }
@@ -408,7 +408,7 @@ async function uploadMultipartBinary(
   token,
   { fileId = '', name, parentId, oldParentId = '', mimeType, bytes }
 ) {
-  const boundary = `refvault_bin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const boundary = `cdp_brain_boundary_bin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const isUpdate = Boolean(fileId);
   const metadata = isUpdate
     ? { name, mimeType }
@@ -501,11 +501,11 @@ async function ensureFolderPath(fetchImpl, token, folderPath, folderIdByPath) {
 }
 
 /**
- * Perform bidirectional incremental sync with the user's `Reference Vault`
+ * Perform bidirectional incremental sync with the user's `cdp-brain`
  * folder in Google Drive.
  *
  * @param {object} [options]
- * @param {string} [options.folderName='Reference Vault']
+ * @param {string} [options.folderName='cdp-brain']
  * @param {string} [options.folderId='']
  * @param {boolean} [options.syncIndexMd=true]
  * @param {boolean} [options.allowSensitive=false]
@@ -516,7 +516,7 @@ async function ensureFolderPath(fetchImpl, token, folderPath, folderIdByPath) {
  * @returns {Promise<{ folderId: string, folderName: string, pulled: number, skipped: number, pushed: number, trashed: number, pruned: number, blockedSensitive: Array<{ relPath: string, title: string, findings: Array<object> }>, indexSynced: boolean, warnings: string[], syncedAt: string }>}
  */
 export async function syncWithGoogleDrive({
-  folderName = 'Reference Vault',
+  folderName = 'cdp-brain',
   folderId = '',
   syncIndexMd = true,
   allowSensitive = false,

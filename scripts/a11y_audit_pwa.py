@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Automated accessibility & screen-reader handoff audit for Reference Vault Offline-First PWA.
+"""Automated accessibility & screen-reader handoff audit for cdp-brain Offline-First PWA.
 
 Serves `pwa/` on an ephemeral `127.0.0.1:0` static HTTP server (with proper MIME types
 for `.webmanifest`, `.js`, and `.mjs`) and validates:
-  - PWA basics: `manifest.webmanifest` (valid JSON, `display: standalone`, valid
-    `share_target` with `action`/`method`/`params`, reachable icons) and `sw.js`
-    (`200 OK` with `CACHE_NAME = refvault-pwa-v4`)
+  - PWA basics: `manifest.webmanifest` (valid JSON, `name == "cdp-brain"`,
+    `display: standalone`, valid `share_target` with `action`/`method`/`params`,
+    reachable icons) and `sw.js` (`200 OK` with `CACHE_NAME = cdp-brain-pwa-v5`)
   - axe-core WCAG 2.0 / 2.1 / 2.2 Level A, AA, and best-practice tags (`bypass_csp=True`)
   - Mobile (390x844, has_touch=True) and Desktop (1280x800) in Light & Dark modes
   - Key PWA states (8 states): initial load (starter vault seeded in IndexedDB), active
@@ -43,7 +43,8 @@ from playwright.sync_api import Locator, Page, sync_playwright
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PWA_DIR = REPO_ROOT / "pwa"
 AXE_JS_PATH = REPO_ROOT / "node_modules" / "axe-core" / "axe.min.js"
-EXPECTED_SW_CACHE_NAME = "refvault-pwa-v4"
+EXPECTED_MANIFEST_NAME = "cdp-brain"
+EXPECTED_SW_CACHE_NAME = "cdp-brain-pwa-v5"
 TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 
 
@@ -139,7 +140,7 @@ def _check_pwa_basics(base_url: str, extra_issues: list[tuple[str, object]]) -> 
             status == 200
             and ("manifest+json" in ctype.lower() or "json" in ctype.lower())
             and isinstance(manifest, dict)
-            and bool(manifest.get("name"))
+            and manifest.get("name") == EXPECTED_MANIFEST_NAME
             and manifest.get("display") == "standalone"
             and all_icons_ok
             and share_target_ok
@@ -148,6 +149,7 @@ def _check_pwa_basics(base_url: str, extra_issues: list[tuple[str, object]]) -> 
             "status": status,
             "contentType": ctype,
             "name": manifest.get("name") if isinstance(manifest, dict) else None,
+            "expectedName": EXPECTED_MANIFEST_NAME,
             "display": manifest.get("display") if isinstance(manifest, dict) else None,
             "shareTarget": {
                 "action": share_target_action,

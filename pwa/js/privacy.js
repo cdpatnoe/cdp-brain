@@ -1,7 +1,7 @@
 /**
  * Privacy scanner for detecting sensitive personal data before unencrypted sync.
  *
- * Mirrors `src/refvault/privacy.py` rules (UK NI, UK UTR, passport, US SSN,
+ * Mirrors `src/cdp_brain/privacy.py` rules (UK NI, UK UTR, passport, US SSN,
  * insurance/financial policy numbers, payment cards, IBAN, UK sort code /
  * account numbers, explicit credentials, PEM private keys) and always redacts
  * raw secret values in reported excerpts.
