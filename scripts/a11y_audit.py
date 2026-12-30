@@ -5,7 +5,7 @@ Serves `pwa/` on an ephemeral `127.0.0.1:0` static HTTP server (with proper MIME
 for `.webmanifest`, `.js`, and `.mjs`) and validates:
   - PWA basics: `manifest.webmanifest` (valid JSON, `name == "cdp-brain"`,
     `display: standalone`, valid `share_target` with `action`/`method`/`params`,
-    reachable icons) and `sw.js` (`200 OK` with `CACHE_NAME = cdp-brain-pwa-v9`)
+    reachable icons) and `sw.js` (`200 OK` with `CACHE_NAME = cdp-brain-pwa-v10`)
   - axe-core WCAG 2.0 / 2.1 / 2.2 Level A, AA, and best-practice tags (`bypass_csp=True`)
   - Mobile (390x844, has_touch=True) and Desktop (1280x800) in Light & Dark modes
   - Key PWA states (9 states): initial load (starter vault seeded in IndexedDB; mobile
@@ -57,7 +57,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PWA_DIR = REPO_ROOT / "pwa"
 AXE_JS_PATH = REPO_ROOT / "node_modules" / "axe-core" / "axe.min.js"
 EXPECTED_MANIFEST_NAME = "cdp-brain"
-EXPECTED_SW_CACHE_NAME = "cdp-brain-pwa-v9"
+EXPECTED_SW_CACHE_NAME = "cdp-brain-pwa-v10"
 TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 
 

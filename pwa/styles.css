@@ -1439,6 +1439,29 @@ textarea {
   min-inline-size: 0;
 }
 
+.note-attachment-preview-link {
+  display: block;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  max-inline-size: 100%;
+}
+
+.note-attachment-preview-link:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.note-attachment-preview {
+  display: block;
+  inline-size: 100%;
+  max-inline-size: 100%;
+  max-block-size: 24rem;
+  object-fit: contain;
+  background-color: var(--bg-surface);
+}
+
 .note-attachment-thumb {
   display: block;
   inline-size: 72px;

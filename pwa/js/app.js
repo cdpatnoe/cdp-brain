@@ -29,6 +29,7 @@ import {
   addNoteAttachment,
   removeNoteAttachment,
   cleanStoredItemTitles,
+  consolidateOrphanNotionAttachments,
   seedStarterVaultIfEmpty,
   loadSettings,
   saveSettings,
@@ -51,7 +52,19 @@ import {
 import { exportVaultAsZip } from "./zipExport.js";
 
 const ROOT_DEFAULT_FOLDERS = ["/", ...DEFAULT_FOLDERS.filter((f) => f && f !== "/")];
-const IMAGE_FORMATS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]);
+const IMAGE_FORMATS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".svg",
+  ".avif",
+  ".bmp",
+  ".heic",
+  ".tif",
+  ".tiff",
+]);
 const TEXT_FORMATS = new Set([".txt", ".md", ".markdown"]);
 const SHARE_INBOX_CACHE = "cdp-brain-share-inbox-v1";
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -1165,11 +1178,20 @@ async function renderNoteAttachments(item) {
     const isPdf = isPdfAttachment(att);
 
     if (isImg && blobUrl) {
-      const thumb = document.createElement("img");
-      thumb.className = "note-attachment-thumb";
-      thumb.src = blobUrl;
-      thumb.alt = fileName;
-      topRow.appendChild(thumb);
+      const previewLink = document.createElement("a");
+      previewLink.className = "note-attachment-preview-link";
+      previewLink.href = blobUrl;
+      previewLink.target = "_blank";
+      previewLink.rel = "noopener noreferrer";
+      previewLink.setAttribute("aria-label", `View full-size image ${fileName}`);
+
+      const previewImg = document.createElement("img");
+      previewImg.className = "note-attachment-preview";
+      previewImg.src = blobUrl;
+      previewImg.alt = fileName;
+      previewImg.loading = "lazy";
+      previewLink.appendChild(previewImg);
+      li.appendChild(previewLink);
     }
 
     const info = document.createElement("div");
@@ -1569,6 +1591,7 @@ async function renderItemView(item) {
       els.downloadImageLink.download = filename;
       els.downloadImageLink.hidden = false;
     } else {
+      els.docImage.removeAttribute("src");
       els.docImage.alt = `${title} (not cached locally)`;
       els.docImageCaption.textContent = `${title} (${filename}) — image file not cached locally yet.`;
       els.downloadImageLink.hidden = true;
@@ -2454,22 +2477,46 @@ function resetNotionPreview() {
 }
 
 function formatNotionPlanEntryLabel(entry) {
-  if (entry.destRelPath) return entry.destRelPath;
-  const folder = entry.folder && entry.folder !== "/" ? `${entry.folder}/` : "";
-  return `${folder}${entry.title || entry.fileName || entry.sourcePath || "Untitled"}`;
+  const base =
+    entry.destRelPath ||
+    `${entry.folder && entry.folder !== "/" ? `${entry.folder}/` : ""}${
+      entry.title || entry.fileName || entry.sourcePath || "Untitled"
+    }`;
+  const embeddedCount = Array.isArray(entry.embeddedAttachments)
+    ? entry.embeddedAttachments.length
+    : 0;
+  if (embeddedCount > 0) {
+    const noun = embeddedCount === 1 ? "attachment" : "attachments";
+    return `${base} (${embeddedCount} embedded ${noun})`;
+  }
+  return base;
 }
 
 function renderNotionPreview(plan) {
   state.pendingNotionPlan = plan;
   const noteCount = plan.notes.length;
-  const attCount = plan.attachments.length;
+  const embeddedCount =
+    Number(plan.embeddedAttachmentCount) ||
+    plan.notes.reduce((sum, n) => sum + (n.embeddedAttachments?.length || 0), 0);
+  const standaloneCount = plan.attachments.length;
   const sensCount = plan.sensitiveNotes.length;
 
-  els.notionPreviewSummary.textContent =
-    `Dry-run preview: ${noteCount} ${noteCount === 1 ? "note" : "notes"}, ` +
-    `${attCount} ${attCount === 1 ? "attachment" : "attachments"} (PDF/images)` +
-    (sensCount > 0 ? `, ${sensCount} flagged by privacy check` : "") +
-    ".";
+  const summaryParts = [
+    `${noteCount} ${noteCount === 1 ? "note" : "notes"}` +
+      (embeddedCount > 0
+        ? ` (${embeddedCount} embedded ${embeddedCount === 1 ? "attachment" : "attachments"})`
+        : ""),
+  ];
+  if (standaloneCount > 0) {
+    summaryParts.push(
+      `${standaloneCount} standalone ${standaloneCount === 1 ? "attachment" : "attachments"}`
+    );
+  }
+  if (sensCount > 0) {
+    summaryParts.push(`${sensCount} flagged by privacy check`);
+  }
+
+  els.notionPreviewSummary.textContent = `Dry-run preview: ${summaryParts.join(", ")}.`;
 
   els.notionPreviewList.textContent = "";
   const sampleItems = [
@@ -2506,7 +2553,7 @@ function renderNotionPreview(plan) {
   }
 
   els.notionPreviewPanel.hidden = false;
-  els.applyNotionImportBtn.disabled = noteCount + attCount === 0;
+  els.applyNotionImportBtn.disabled = noteCount + standaloneCount === 0;
   els.applyNotionImportBtn.focus();
   announce(els.notionPreviewSummary.textContent);
 }
@@ -2559,11 +2606,21 @@ async function handleApplyNotionImport() {
     resetNotionPreview();
     await reloadVault({ announceResults: false, autoSelectFirst: true });
 
-    const msg =
-      `Notion import complete: ${res.importedNotes} ${res.importedNotes === 1 ? "note" : "notes"}, ` +
-      `${res.importedAttachments} ${res.importedAttachments === 1 ? "attachment" : "attachments"}` +
-      (res.skippedSensitive > 0 ? `, ${res.skippedSensitive} sensitive skipped` : "") +
-      ".";
+    const embedded = Number(res.importedEmbeddedAttachments || 0);
+    const standalone = Number(res.importedStandaloneAttachments || 0);
+    const parts = [
+      `${res.importedNotes} ${res.importedNotes === 1 ? "note" : "notes"}` +
+        (embedded > 0
+          ? ` (${embedded} embedded ${embedded === 1 ? "attachment" : "attachments"})`
+          : ""),
+    ];
+    if (standalone > 0) {
+      parts.push(`${standalone} standalone ${standalone === 1 ? "attachment" : "attachments"}`);
+    }
+    if (res.skippedSensitive > 0) {
+      parts.push(`${res.skippedSensitive} sensitive skipped`);
+    }
+    const msg = `Notion import complete: ${parts.join(", ")}.`;
     showInlineInfo(els.settingsFeedback, msg);
     announce(msg);
   } catch (err) {
@@ -3071,10 +3128,19 @@ async function init() {
   try {
     await seedStarterVaultIfEmpty();
     const cleaned = await cleanStoredItemTitles();
+    const consolidated = await consolidateOrphanNotionAttachments();
     await reloadVault({ announceResults: true, autoSelectFirst: !isMobileViewport() });
-    if (cleaned.cleanedItems > 0) {
-      const noun = cleaned.cleanedItems === 1 ? "title" : "titles";
-      announce(`Trimmed UUIDs from ${cleaned.cleanedItems} ${noun}. Sync to update Google Drive.`);
+    if (cleaned.cleanedItems > 0 || consolidated.embeddedCount > 0) {
+      const updates = [];
+      if (cleaned.cleanedItems > 0) {
+        const noun = cleaned.cleanedItems === 1 ? "title" : "titles";
+        updates.push(`trimmed UUIDs from ${cleaned.cleanedItems} ${noun}`);
+      }
+      if (consolidated.embeddedCount > 0) {
+        const noun = consolidated.embeddedCount === 1 ? "attachment" : "attachments";
+        updates.push(`embedded ${consolidated.embeddedCount} ${noun} into their notes`);
+      }
+      announce(`Updated vault: ${updates.join(" and ")}. Sync to update Google Drive.`);
     }
     await handleIncomingShare();
   } catch (err) {

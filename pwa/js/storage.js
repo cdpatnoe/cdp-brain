@@ -17,6 +17,7 @@ import {
   normalizeFolder,
   normalizeTags,
   stripControlChars,
+  stripUuidFromFileName,
 } from './model.js';
 
 const DB_NAME = 'CDPBrainDB';
@@ -42,7 +43,19 @@ const DEFAULT_SETTINGS = Object.freeze({
 
 const ALLOWED_THEMES = new Set(['system', 'light', 'dark']);
 
-const LEGACY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic']);
+const LEGACY_IMAGE_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.heic',
+  '.svg',
+  '.avif',
+  '.bmp',
+  '.tif',
+  '.tiff',
+]);
 const EXT_TO_MIME = {
   '.pdf': 'application/pdf',
   '.png': 'image/png',
@@ -51,6 +64,11 @@ const EXT_TO_MIME = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.heic': 'image/heic',
+  '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
 };
 
 // In-memory fallbacks used only in non-browser environments (e.g. Node tests).
@@ -1266,6 +1284,191 @@ export async function cleanStoredItemTitles() {
   }
 
   return { cleanedItems, cleanedFolders };
+}
+
+function extractBodyAttachmentRefs(body) {
+  const refs = new Set();
+  const text = stripControlChars(String(body ?? ''));
+  for (const match of text.matchAll(/(?:^|\s)Attachment:\s*([^\n\r]+)/gi)) {
+    const raw = match[1].trim().replace(/[),.;]+$/, '').trim();
+    if (!raw) continue;
+    refs.add(raw.toLowerCase());
+    const stripped = stripUuidFromFileName(raw);
+    if (stripped) {
+      refs.add(stripped.toLowerCase());
+    }
+  }
+  return refs;
+}
+
+function noteSubfolderKey(note) {
+  const folder = normalizeFolder(note?.folder || '/');
+  const title = stripControlChars(String(note?.title ?? '')).trim();
+  if (!title) return '';
+  return folder === '/' ? title : `${folder}/${title}`;
+}
+
+/**
+ * Consolidate previously-imported standalone Notion images/PDFs into their
+ * parent notes' `attachments[]` list.
+ *
+ * Matches standalone items that are either explicitly referenced via
+ * `Attachment: <fileName>` in a note's body or sitting in a note's exact
+ * Notion page subfolder (`<note.folder>/<note.title>`). Local blobs are copied
+ * to the new embedded attachment ID and `driveFileId` is preserved on the
+ * parent note; old standalone records are tombstoned with an empty
+ * `driveFileId` so Drive sync cleans up the duplicate item without trashing
+ * the underlying binary file.
+ *
+ * @returns {Promise<{ embeddedCount: number, updatedNotes: number }>}
+ */
+export async function consolidateOrphanNotionAttachments() {
+  const allItems = await getAllItems();
+  const notes = allItems.filter((item) => item.kind === 'note');
+  const standalones = allItems.filter(
+    (item) => (item.kind === 'image' || item.kind === 'pdf') && item.attachment && item.source !== 'starter'
+  );
+
+  if (notes.length === 0 || standalones.length === 0) {
+    return { embeddedCount: 0, updatedNotes: 0 };
+  }
+
+  const defaultFoldersLower = new Set(DEFAULT_FOLDERS.map((f) => f.toLowerCase()));
+  const notesById = new Map(notes.map((n) => [n.id, cloneItem(n)]));
+  const refsByNoteId = new Map();
+  const notesBySubfolder = new Map();
+
+  for (const note of notes) {
+    refsByNoteId.set(note.id, extractBodyAttachmentRefs(note.body));
+    const subKey = noteSubfolderKey(note).toLowerCase();
+    if (subKey) {
+      const list = notesBySubfolder.get(subKey) || [];
+      list.push(note);
+      notesBySubfolder.set(subKey, list);
+    }
+  }
+
+  const findParentNote = (standalone) => {
+    const rawFile = String(standalone.attachment?.fileName || '').trim();
+    const cleanFile = stripUuidFromFileName(rawFile) || rawFile;
+    const candidateNames = new Set(
+      [rawFile.toLowerCase(), cleanFile.toLowerCase()].filter(Boolean)
+    );
+    const attFolderLower = normalizeFolder(standalone.folder).toLowerCase();
+
+    // Strategy 1: Explicit `Attachment: <fileName>` mention in note body
+    const refMatches = [];
+    for (const note of notes) {
+      const noteRefs = refsByNoteId.get(note.id);
+      if (!noteRefs || noteRefs.size === 0) continue;
+      let hit = false;
+      for (const cand of candidateNames) {
+        if (noteRefs.has(cand)) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) refMatches.push(note);
+    }
+
+    if (refMatches.length > 0) {
+      const exactSub = refMatches.find(
+        (n) => noteSubfolderKey(n).toLowerCase() === attFolderLower
+      );
+      if (exactSub) return exactSub;
+
+      const sameFolder = refMatches.find(
+        (n) => normalizeFolder(n.folder).toLowerCase() === attFolderLower
+      );
+      if (sameFolder) return sameFolder;
+
+      if (refMatches.length === 1) return refMatches[0];
+    }
+
+    // Strategy 2: Exact Notion page subfolder `<note.folder>/<note.title>` (excluding top-level default folders)
+    if (attFolderLower && attFolderLower !== '/' && !defaultFoldersLower.has(attFolderLower)) {
+      const subMatches = notesBySubfolder.get(attFolderLower) || [];
+      if (subMatches.length === 1) {
+        const candidate = subMatches[0];
+        if (standalone.kind === 'image' || (refsByNoteId.get(candidate.id)?.size || 0) > 0) {
+          return candidate;
+        }
+      }
+    }
+
+    return null;
+  };
+
+  const dirtyNoteIds = new Set();
+  const baseNowMs = Date.now();
+  let embeddedCount = 0;
+
+  for (const standalone of standalones) {
+    const matched = findParentNote(standalone);
+    if (!matched) continue;
+
+    const parent = notesById.get(matched.id);
+    if (!parent) continue;
+
+    const rawFileName = String(standalone.attachment.fileName || '').trim() || `${standalone.title || 'attachment'}`;
+    const cleanFileName = stripUuidFromFileName(rawFileName) || rawFileName;
+    const driveFileId = String(standalone.attachment.driveFileId || '').trim();
+    const size = Number(standalone.attachment.size || 0);
+
+    const alreadyEmbedded = (parent.attachments || []).some(
+      (att) =>
+        (driveFileId && att.driveFileId === driveFileId) ||
+        (att.fileName.toLowerCase() === cleanFileName.toLowerCase() && Number(att.size || 0) === size)
+    );
+
+    if (!alreadyEmbedded) {
+      const newAttId = generateId();
+      const blob = await getBlob(standalone.id);
+      if (blob) {
+        await putBlob(newAttId, blob);
+      }
+      parent.attachments = [
+        ...(parent.attachments || []),
+        {
+          id: newAttId,
+          fileName: cleanFileName,
+          mimeType: standalone.attachment.mimeType || 'application/octet-stream',
+          size: blob ? blob.size : size,
+          driveFileId,
+          extractedText: standalone.attachment.extractedText || '',
+        },
+      ];
+      dirtyNoteIds.add(parent.id);
+    }
+
+    // Remove the old standalone entry and record a tombstone without driveFileId
+    // so Drive removes the duplicate item while preserving the shared binary file.
+    await deleteItem(standalone.id, { recordTombstone: false });
+    await deleteBlob(standalone.id);
+    await putTombstone({
+      id: standalone.id,
+      deletedAt: new Date(baseNowMs).toISOString(),
+      driveFileId: '',
+    });
+    embeddedCount += 1;
+  }
+
+  for (const noteId of dirtyNoteIds) {
+    const parent = notesById.get(noteId);
+    if (!parent) continue;
+    const prevTs = Date.parse(parent.updatedAt || '');
+    const nextTs = Number.isFinite(prevTs) ? Math.max(baseNowMs, prevTs + 1000) : baseNowMs;
+    await putItem({
+      ...parent,
+      updatedAt: new Date(nextTs).toISOString(),
+      dirty: true,
+    });
+  }
+
+  return {
+    embeddedCount,
+    updatedNotes: dirtyNoteIds.size,
+  };
 }
 
 /**

@@ -15,6 +15,7 @@ import {
   createItem,
   extractInlineTags,
   extractSummary,
+  generateId,
   normalizeTags,
   stripControlChars,
   stripUuidFromFileName,
@@ -23,7 +24,19 @@ import {
 import { extractPdfTextFromBuffer } from './pdfText.js';
 import { scanSensitive } from './privacy.js';
 
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic']);
+const IMAGE_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.heic',
+  '.svg',
+  '.avif',
+  '.bmp',
+  '.tif',
+  '.tiff',
+]);
 const PDF_EXTS = new Set(['.pdf']);
 const ATTACHMENT_EXTS = new Set([...IMAGE_EXTS, ...PDF_EXTS]);
 const NOTE_EXTS = new Set(['.md', '.markdown', '.txt']);
@@ -36,6 +49,11 @@ const EXT_TO_MIME = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.heic': 'image/heic',
+  '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
 };
 
 const MAX_ZIP_ENTRIES = 2000;
@@ -494,14 +512,126 @@ function extractExistingPaths(existingItemsOrPaths) {
   return used;
 }
 
+function resolveRelativePosixPath(baseDir, rawTarget) {
+  let target = String(rawTarget ?? '').trim().replace(/^<|>$/g, '');
+  if (!target || /^(https?:|mailto:|data:|tel:|#)/i.test(target)) {
+    return null;
+  }
+  // Drop optional Markdown title after whitespace inside `(... "title")` if unencoded.
+  const titleMatch = target.match(/^(\S+)\s+["'][^"']*["']$/);
+  if (titleMatch) {
+    target = titleMatch[1];
+  }
+  // Strip local `#fragment` or `?query` suffixes.
+  target = target.split('#')[0].split('?')[0].trim();
+  if (!target) return null;
+
+  // Handle Notion's occasional `attachment:<uuid>:<filename>` URI scheme.
+  const notionAttMatch = target.match(/^attachment:[^:]+:(.+)$/i);
+  if (notionAttMatch) {
+    target = notionAttMatch[1];
+  }
+
+  let decoded = target;
+  try {
+    decoded = decodeURIComponent(target);
+  } catch {
+    decoded = target;
+  }
+  decoded = decoded.replace(/\\/g, '/').trim();
+  if (!decoded) return null;
+
+  const isAbs = decoded.startsWith('/');
+  const combined = isAbs ? decoded : baseDir ? `${baseDir}/${decoded}` : decoded;
+  const parts = combined.split('/');
+  const stack = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0) stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  const resolvedPath = stack.join('/');
+  const baseName = stack.length > 0 ? stack[stack.length - 1] : decoded.split('/').pop() || '';
+  if (!baseName) return null;
+
+  return {
+    decodedPath: decoded.replace(/^\/+/, ''),
+    resolvedPath,
+    baseName,
+    cleanBaseName: sanitizeFilenameWithExt(baseName),
+  };
+}
+
+function extractLocalAttachmentRefs(rawMarkdown, noteRawDir) {
+  const text = stripControlChars(String(rawMarkdown ?? ''));
+  const refs = [];
+  const seen = new Set();
+
+  const pushTarget = (rawTarget) => {
+    const resolved = resolveRelativePosixPath(noteRawDir, rawTarget);
+    if (!resolved) return;
+    const ext = getExt(resolved.baseName);
+    if (!ATTACHMENT_EXTS.has(ext)) return;
+    const key = `${resolved.resolvedPath.toLowerCase()}|${resolved.baseName.toLowerCase()}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      refs.push(resolved);
+    }
+  };
+
+  // Markdown images `![alt](target)` and links `[label](target)`
+  for (const match of text.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/g)) {
+    pushTarget(match[1]);
+  }
+  // HTML `<img src="target">` tags sometimes emitted inside Notion callouts/tables
+  for (const match of text.matchAll(/<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) {
+    pushTarget(match[1] || match[2] || match[3] || '');
+  }
+
+  return refs;
+}
+
+function allocateNoteAttachmentName(rawCleanName, usedNames) {
+  const dotIdx = rawCleanName.lastIndexOf('.');
+  const stem = dotIdx > 0 ? rawCleanName.slice(0, dotIdx) : rawCleanName;
+  const ext = dotIdx > 0 ? rawCleanName.slice(dotIdx) : '';
+  let candidate = rawCleanName;
+  let n = 2;
+  while (usedNames.has(candidate.toLowerCase())) {
+    candidate = `${stem}-${n}${ext}`;
+    n += 1;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
+
 /**
  * Build a safe dry-run Notion import plan (writes nothing to IndexedDB).
+ *
+ * Images and PDFs referenced by a Notion note (via Markdown/HTML links or
+ * Notion's sibling page asset folder) are embedded directly into that note's
+ * `embeddedAttachments` array so they appear inline inside the note. Any
+ * unlinked attachments remain in `attachments` as standalone items.
  *
  * @param {Array<{ path: string, bytes: Uint8Array, mtimeMs?: number }>} entries
  * @param {Iterable<string | object>} [existingPaths=[]]
  * @returns {{
- *   notes: Array<{ sourcePath: string, destRelPath: string, folder: string, title: string, tags: string[], plainText: string, mtimeMs: number, sensitiveFindings: Array<object> }>,
+ *   notes: Array<{
+ *     sourcePath: string,
+ *     destRelPath: string,
+ *     folder: string,
+ *     title: string,
+ *     tags: string[],
+ *     plainText: string,
+ *     embeddedAttachments: Array<{ sourcePath: string, fileName: string, format: string, mimeType: string, kind: 'pdf' | 'image', bytes: Uint8Array, mtimeMs: number, sensitiveFindings: Array<object> }>,
+ *     mtimeMs: number,
+ *     sensitiveFindings: Array<object>
+ *   }>,
  *   attachments: Array<{ sourcePath: string, destRelPath: string, folder: string, title: string, fileName: string, format: string, mimeType: string, kind: 'pdf' | 'image', bytes: Uint8Array, mtimeMs: number, sensitiveFindings: Array<object> }>,
+ *   embeddedAttachmentCount: number,
  *   sensitiveNotes: Array<object>,
  *   skippedFiles: string[],
  *   warnings: string[]
@@ -530,9 +660,20 @@ export function planNotionImport(entries, existingPaths = []) {
     }
   }
 
-  // Plan attachments first so note link rewriting knows their clean filenames.
+  // Index all attachments first so notes can match and embed referenced assets.
   const attachmentNameMap = new Map();
-  const attachments = [];
+  const allAttachmentMeta = [];
+  const byNormPath = new Map();
+  const byRawDir = new Map();
+  const byBaseName = new Map();
+  const byCleanBaseName = new Map();
+
+  const pushToMapList = (map, key, val) => {
+    const list = map.get(key) || [];
+    list.push(val);
+    map.set(key, list);
+  };
+
   for (const entry of rawAttachments) {
     const slashIdx = entry.path.lastIndexOf('/');
     const rawDir = slashIdx === -1 ? '' : entry.path.slice(0, slashIdx);
@@ -540,32 +681,78 @@ export function planNotionImport(entries, existingPaths = []) {
 
     const folder = cleanFolderPath(rawDir);
     const cleanFile = sanitizeFilenameWithExt(rawFile);
-    const destRelPath = allocateUniquePath(folder, cleanFile, usedPaths);
-    const destFilename = destRelPath.split('/').pop();
-    const format = getExt(destRelPath);
-    const title = getTitleFromPath(destRelPath);
+    const format = getExt(cleanFile);
+    const mimeType = EXT_TO_MIME[format] || 'application/octet-stream';
+    const kind = format === '.pdf' ? 'pdf' : 'image';
+    const sensitiveFindings = scanSensitive('', cleanFile);
 
-    attachmentNameMap.set(entry.path.toLowerCase(), destFilename);
-    attachmentNameMap.set(rawFile.toLowerCase(), destFilename);
-
-    const sensitiveFindings = scanSensitive('', destRelPath);
-    attachments.push({
+    const meta = {
       sourcePath: entry.path,
-      destRelPath,
+      rawDir,
+      rawFile,
       folder,
-      title,
-      fileName: destFilename,
+      cleanFile,
       format,
-      mimeType: EXT_TO_MIME[format] || 'application/octet-stream',
-      kind: format === '.pdf' ? 'pdf' : 'image',
+      mimeType,
+      kind,
       bytes: entry.bytes,
       mtimeMs: entry.mtimeMs || Date.now(),
       sensitiveFindings,
-    });
+    };
+    allAttachmentMeta.push(meta);
+
+    byNormPath.set(entry.path.toLowerCase(), meta);
+    pushToMapList(byRawDir, rawDir.toLowerCase(), meta);
+    pushToMapList(byBaseName, rawFile.toLowerCase(), meta);
+    pushToMapList(byCleanBaseName, cleanFile.toLowerCase(), meta);
+
+    attachmentNameMap.set(entry.path.toLowerCase(), cleanFile);
+    attachmentNameMap.set(rawFile.toLowerCase(), cleanFile);
   }
 
+  const claimedAttachmentPaths = new Set();
   const notes = [];
   const sensitiveNotes = [];
+  let embeddedAttachmentCount = 0;
+
+  const findAttachmentForRef = (ref, noteRawDir, rawSiblingDirLower) => {
+    // 1. Exact path resolved relative to the note's directory.
+    const byResolved = byNormPath.get(ref.resolvedPath.toLowerCase());
+    if (byResolved) return byResolved;
+
+    // 2. Exact decoded path as written.
+    const byDecoded = byNormPath.get(ref.decodedPath.toLowerCase());
+    if (byDecoded) return byDecoded;
+
+    // 3. Match inside the note's sibling asset folder or same directory.
+    const baseLower = ref.baseName.toLowerCase();
+    const cleanBaseLower = ref.cleanBaseName.toLowerCase();
+    const siblingList = byRawDir.get(rawSiblingDirLower) || [];
+    const inSibling = siblingList.find(
+      (m) => m.rawFile.toLowerCase() === baseLower || m.cleanFile.toLowerCase() === cleanBaseLower
+    );
+    if (inSibling) return inSibling;
+
+    const sameDirList = byRawDir.get(noteRawDir.toLowerCase()) || [];
+    const inSameDir = sameDirList.find(
+      (m) => m.rawFile.toLowerCase() === baseLower || m.cleanFile.toLowerCase() === cleanBaseLower
+    );
+    if (inSameDir) return inSameDir;
+
+    // 4. Fallback to basename match when unambiguous (or endsWith decodedPath).
+    const suffixTarget = `/${ref.decodedPath.toLowerCase()}`;
+    const bySuffix = allAttachmentMeta.find((m) => m.sourcePath.toLowerCase().endsWith(suffixTarget));
+    if (bySuffix) return bySuffix;
+
+    const byBase = byBaseName.get(baseLower) || [];
+    if (byBase.length === 1) return byBase[0];
+
+    const byCleanBase = byCleanBaseName.get(cleanBaseLower) || [];
+    if (byCleanBase.length === 1) return byCleanBase[0];
+
+    return null;
+  };
+
   for (const entry of rawNotes) {
     const slashIdx = entry.path.lastIndexOf('/');
     const rawDir = slashIdx === -1 ? '' : entry.path.slice(0, slashIdx);
@@ -583,12 +770,52 @@ export function planNotionImport(entries, existingPaths = []) {
     const destRelPath = allocateUniquePath(folder, cleanFile, usedPaths);
     const title = cleanTitle(getTitleFromPath(destRelPath), plainText);
 
+    // Match attachments referenced in Markdown/HTML or stored in this note's sibling asset folder.
+    const rawSiblingDirLower = (rawDir ? `${rawDir}/${rawStem}` : rawStem).toLowerCase();
+    const matchedMeta = [];
+    const matchedSourcePaths = new Set();
+
+    for (const ref of extractLocalAttachmentRefs(rawText, rawDir)) {
+      const hit = findAttachmentForRef(ref, rawDir, rawSiblingDirLower);
+      if (hit && !matchedSourcePaths.has(hit.sourcePath)) {
+        matchedSourcePaths.add(hit.sourcePath);
+        matchedMeta.push(hit);
+      }
+    }
+
+    for (const siblingAtt of byRawDir.get(rawSiblingDirLower) || []) {
+      if (!matchedSourcePaths.has(siblingAtt.sourcePath)) {
+        matchedSourcePaths.add(siblingAtt.sourcePath);
+        matchedMeta.push(siblingAtt);
+      }
+    }
+
+    const usedNoteAttNames = new Set();
+    const embeddedAttachments = matchedMeta.map((meta) => {
+      claimedAttachmentPaths.add(meta.sourcePath);
+      const uniqueName = allocateNoteAttachmentName(meta.cleanFile, usedNoteAttNames);
+      return {
+        sourcePath: meta.sourcePath,
+        fileName: uniqueName,
+        format: meta.format,
+        mimeType: meta.mimeType,
+        kind: meta.kind,
+        bytes: meta.bytes,
+        mtimeMs: meta.mtimeMs,
+        sensitiveFindings: meta.sensitiveFindings,
+      };
+    });
+    embeddedAttachmentCount += embeddedAttachments.length;
+
     // Combine inline `#tags` and Notion CSV tags into first-class normalized tags.
     const inlineTags = extractInlineTags(plainText);
     const csvTags = csvTagsByTitle.get(title.toLowerCase()) || [];
     const tags = normalizeTags([...inlineTags, ...csvTags]);
 
-    const sensitiveFindings = scanSensitive(plainText, destRelPath);
+    const sensitiveFindings = [
+      ...scanSensitive(plainText, destRelPath),
+      ...embeddedAttachments.flatMap((att) => att.sensitiveFindings || []),
+    ];
 
     const noteItem = {
       sourcePath: entry.path,
@@ -597,6 +824,7 @@ export function planNotionImport(entries, existingPaths = []) {
       title,
       tags,
       plainText,
+      embeddedAttachments,
       mtimeMs: entry.mtimeMs || Date.now(),
       sensitiveFindings,
     };
@@ -606,9 +834,33 @@ export function planNotionImport(entries, existingPaths = []) {
     }
   }
 
+  // Remaining unlinked attachments become standalone PDF/image items so nothing is lost.
+  const attachments = [];
+  for (const meta of allAttachmentMeta) {
+    if (claimedAttachmentPaths.has(meta.sourcePath)) continue;
+    const destRelPath = allocateUniquePath(meta.folder, meta.cleanFile, usedPaths);
+    const destFilename = destRelPath.split('/').pop();
+    const title = getTitleFromPath(destRelPath);
+    const sensitiveFindings = scanSensitive('', destRelPath);
+    attachments.push({
+      sourcePath: meta.sourcePath,
+      destRelPath,
+      folder: meta.folder,
+      title,
+      fileName: destFilename,
+      format: meta.format,
+      mimeType: meta.mimeType,
+      kind: meta.kind,
+      bytes: meta.bytes,
+      mtimeMs: meta.mtimeMs,
+      sensitiveFindings,
+    });
+  }
+
   return {
     notes,
     attachments,
+    embeddedAttachmentCount,
     sensitiveNotes,
     skippedFiles,
     warnings,
@@ -619,8 +871,9 @@ export function planNotionImport(entries, existingPaths = []) {
  * Apply a previously generated dry-run Notion import plan into JSON item storage.
  *
  * Writes unified JSON `ItemRecord`s via `putItem` and binary blobs keyed by
- * `item.id` via `putBlob(item.id, blob)`. Sensitive items are skipped by default
- * unless `allowSensitive === true`.
+ * `att.id` (for embedded note attachments) or `item.id` (for standalone
+ * attachments) via `putBlob`. Sensitive items are skipped by default unless
+ * `allowSensitive === true`.
  *
  * @param {ReturnType<typeof planNotionImport>} plan
  * @param {object} deps
@@ -628,7 +881,14 @@ export function planNotionImport(entries, existingPaths = []) {
  * @param {(item: object) => Promise<object>} deps.putItem
  * @param {(id: string, blob: Blob) => Promise<void>} deps.putBlob
  * @param {(buf: ArrayBuffer) => Promise<string>} [deps.extractPdfText=extractPdfTextFromBuffer]
- * @returns {Promise<{ importedNotes: number, importedAttachments: number, skippedSensitive: number, warnings: string[] }>}
+ * @returns {Promise<{
+ *   importedNotes: number,
+ *   importedAttachments: number,
+ *   importedEmbeddedAttachments: number,
+ *   importedStandaloneAttachments: number,
+ *   skippedSensitive: number,
+ *   warnings: string[]
+ * }>}
  */
 export async function applyNotionImportPlan(
   plan,
@@ -640,7 +900,8 @@ export async function applyNotionImportPlan(
   }
 ) {
   let importedNotes = 0;
-  let importedAttachments = 0;
+  let importedEmbeddedAttachments = 0;
+  let importedStandaloneAttachments = 0;
   let skippedSensitive = 0;
   const warnings = [...(plan.warnings || [])];
 
@@ -649,6 +910,49 @@ export async function applyNotionImportPlan(
       skippedSensitive += 1;
       continue;
     }
+
+    const noteAttachments = [];
+    for (const att of Array.isArray(item.embeddedAttachments) ? item.embeddedAttachments : []) {
+      let extractedText = '';
+      if (att.format === '.pdf') {
+        try {
+          const ab = att.bytes.buffer.slice(
+            att.bytes.byteOffset,
+            att.bytes.byteOffset + att.bytes.byteLength
+          );
+          extractedText = await extractPdfText(ab);
+        } catch (err) {
+          warnings.push(`Could not extract text from ${att.fileName}: ${err.message}`);
+        }
+      }
+
+      const attFindings = extractedText
+        ? scanSensitive(extractedText, att.fileName)
+        : att.sensitiveFindings || [];
+      if (attFindings.length > 0 && !allowSensitive) {
+        skippedSensitive += 1;
+        warnings.push(
+          `Skipped sensitive embedded attachment "${att.fileName}" on "${item.title}".`
+        );
+        continue;
+      }
+
+      const attId = generateId();
+      const mimeType = att.mimeType || EXT_TO_MIME[att.format] || 'application/octet-stream';
+      const blob = new Blob([att.bytes], { type: mimeType });
+      await putBlob(attId, blob);
+
+      noteAttachments.push({
+        id: attId,
+        fileName: att.fileName || 'attachment',
+        mimeType,
+        size: att.bytes.byteLength,
+        driveFileId: '',
+        extractedText,
+      });
+      importedEmbeddedAttachments += 1;
+    }
+
     const iso = new Date(item.mtimeMs || Date.now()).toISOString();
     const record = createItem({
       kind: 'note',
@@ -659,6 +963,7 @@ export async function applyNotionImportPlan(
       body: item.plainText,
       summary: extractSummary(item.plainText),
       attachment: null,
+      attachments: noteAttachments,
       createdAt: iso,
       updatedAt: iso,
       dirty: true,
@@ -722,13 +1027,16 @@ export async function applyNotionImportPlan(
     const blob = new Blob([att.bytes], { type: mimeType });
     await putBlob(record.id, blob);
     await putItem(record);
-    importedAttachments += 1;
+    importedStandaloneAttachments += 1;
   }
 
   return {
     importedNotes,
-    importedAttachments,
+    importedAttachments: importedEmbeddedAttachments + importedStandaloneAttachments,
+    importedEmbeddedAttachments,
+    importedStandaloneAttachments,
     skippedSensitive,
     warnings,
   };
 }
+

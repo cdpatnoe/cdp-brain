@@ -675,12 +675,24 @@ export async function syncWithGoogleDrive({
     }
   }
 
-  // Step 4: Trash deleted attachment binaries on Google Drive.
+  // Step 4: Trash deleted attachment binaries on Google Drive (never trash files still referenced by live items).
   let trashed = 0;
+  const liveDriveFileIds = new Set();
+  for (const liveItem of merged.items) {
+    if (liveItem?.attachment?.driveFileId) {
+      liveDriveFileIds.add(liveItem.attachment.driveFileId);
+    }
+    for (const att of Array.isArray(liveItem?.attachments) ? liveItem.attachments : []) {
+      if (att?.driveFileId) {
+        liveDriveFileIds.add(att.driveFileId);
+      }
+    }
+  }
+
   const trashCandidates = new Map(); // driveFileId -> tombstoneId
 
   for (const [id, driveFileId] of localTombstoneDriveIdById.entries()) {
-    if (!mergedItemIds.has(id) && driveFileId) {
+    if (!mergedItemIds.has(id) && driveFileId && !liveDriveFileIds.has(driveFileId)) {
       trashCandidates.set(driveFileId, id);
     }
   }
@@ -688,11 +700,11 @@ export async function syncWithGoogleDrive({
     if (mergedItemIds.has(deletedId)) continue;
     const remoteDeleted = remoteItemsById.get(deletedId);
     const remoteAttId = remoteDeleted?.attachment?.driveFileId || '';
-    if (remoteAttId && !trashCandidates.has(remoteAttId)) {
+    if (remoteAttId && !liveDriveFileIds.has(remoteAttId) && !trashCandidates.has(remoteAttId)) {
       trashCandidates.set(remoteAttId, deletedId);
     }
     for (const att of Array.isArray(remoteDeleted?.attachments) ? remoteDeleted.attachments : []) {
-      if (att?.driveFileId && !trashCandidates.has(att.driveFileId)) {
+      if (att?.driveFileId && !liveDriveFileIds.has(att.driveFileId) && !trashCandidates.has(att.driveFileId)) {
         trashCandidates.set(att.driveFileId, att.id || deletedId);
       }
     }

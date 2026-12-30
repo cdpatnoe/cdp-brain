@@ -30,6 +30,7 @@ import {
   addChecklistItem,
   addNoteAttachment,
   cleanStoredItemTitles,
+  consolidateOrphanNotionAttachments,
   deleteBlob,
   deleteItem,
   deleteTombstone,
@@ -1197,7 +1198,8 @@ describe('notionImport.js and zipExport.js', () => {
     const entries = await readZipEntries(outerZip);
     const plan = planNotionImport(entries);
     assert.equal(plan.notes.length, 2);
-    assert.equal(plan.attachments.length, 1);
+    assert.equal(plan.embeddedAttachmentCount, 1);
+    assert.equal(plan.attachments.length, 0);
     assert.equal(plan.sensitiveNotes.length, 1);
 
     const res = await applyNotionImportPlan(plan, {
@@ -1207,22 +1209,26 @@ describe('notionImport.js and zipExport.js', () => {
     });
     assert.equal(res.importedNotes, 1);
     assert.equal(res.importedAttachments, 1);
+    assert.equal(res.importedEmbeddedAttachments, 1);
+    assert.equal(res.importedStandaloneAttachments, 0);
     assert.equal(res.skippedSensitive, 1);
 
     const items = await getAllItems();
-    assert.equal(items.length, 2);
-    const noteItem = items.find((i) => i.kind === 'note');
-    const pdfItem = items.find((i) => i.kind === 'pdf');
+    assert.equal(items.length, 1);
+    const noteItem = items[0];
 
+    assert.equal(noteItem.kind, 'note');
     assert.equal(noteItem.title, 'Boiler Guide');
     assert.equal(noteItem.folder, 'Home');
     assert.deepEqual(noteItem.tags, ['heating', 'boiler', 'maintenance']);
     assert.ok(noteItem.body.includes('Attachment: Manual.pdf'));
 
-    assert.equal(pdfItem.title, 'Manual');
-    assert.equal(pdfItem.folder, 'Home');
-    assert.equal(pdfItem.attachment.extractedText, 'Warranty valid until 2029');
-    const storedPdfBlob = await getBlob(pdfItem.id);
+    assert.equal(noteItem.attachments.length, 1);
+    const embeddedPdf = noteItem.attachments[0];
+    assert.equal(embeddedPdf.fileName, 'Manual.pdf');
+    assert.equal(embeddedPdf.mimeType, 'application/pdf');
+    assert.equal(embeddedPdf.extractedText, 'Warranty valid until 2029');
+    const storedPdfBlob = await getBlob(embeddedPdf.id);
     assert.ok(storedPdfBlob);
     assert.equal(storedPdfBlob.size, pdfBytes.byteLength);
   });
@@ -2106,4 +2112,297 @@ describe('UUID title trimming & startup cleanup', () => {
     assert.equal(updatedRemote.items[0].title, 'Car Service');
   });
 });
+
+// ============================================================================
+// 10. Embedded Notion attachments & startup consolidation (v0.11.0)
+// ============================================================================
+
+describe('Embedded Notion attachments & consolidation', () => {
+  it('embeds Markdown images, HTML <img>, and sibling-folder assets into parent notes while keeping loose files standalone', async () => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+    const jpgBytes = new Uint8Array([255, 216, 255, 224, 9, 8, 7]);
+    const svgBytes = encoder.encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    const loosePdfBytes = buildMinimalPdf('Standalone tax statement');
+
+    const plan = planNotionImport([
+      {
+        path: 'Home/Kitchen Remodel 2997733075bc8088bb46c75511b3ed58.md',
+        bytes: encoder.encode(
+          '# Kitchen Remodel\n![tile](Kitchen%20Remodel%202997733075bc8088bb46c75511b3ed58/tile.png)\n<img src="Kitchen%20Remodel%202997733075bc8088bb46c75511b3ed58/diagram.svg" />'
+        ),
+      },
+      {
+        path: 'Home/Kitchen Remodel 2997733075bc8088bb46c75511b3ed58/tile.png',
+        bytes: pngBytes,
+      },
+      {
+        path: 'Home/Kitchen Remodel 2997733075bc8088bb46c75511b3ed58/diagram.svg',
+        bytes: svgBytes,
+      },
+      {
+        // Unreferenced image sitting directly inside the note's Notion sibling asset folder
+        path: 'Home/Kitchen Remodel 2997733075bc8088bb46c75511b3ed58/extra-swatch.jpg',
+        bytes: jpgBytes,
+      },
+      {
+        // Loose unlinked PDF stays standalone
+        path: 'Taxes/Statement 2026.pdf',
+        bytes: loosePdfBytes,
+      },
+    ]);
+
+    assert.equal(plan.notes.length, 1);
+    assert.equal(plan.embeddedAttachmentCount, 3);
+    assert.equal(plan.notes[0].embeddedAttachments.length, 3);
+    assert.equal(plan.attachments.length, 1);
+    assert.equal(plan.attachments[0].title, 'Statement 2026');
+
+    const res = await applyNotionImportPlan(plan, {
+      allowSensitive: false,
+      putItem,
+      putBlob,
+    });
+    assert.equal(res.importedNotes, 1);
+    assert.equal(res.importedEmbeddedAttachments, 3);
+    assert.equal(res.importedStandaloneAttachments, 1);
+    assert.equal(res.importedAttachments, 4);
+
+    const items = await getAllItems();
+    assert.equal(items.length, 2);
+
+    const kitchen = items.find((i) => i.kind === 'note');
+    assert.equal(kitchen.title, 'Kitchen Remodel');
+    assert.equal(kitchen.attachments.length, 3);
+    assert.deepEqual(
+      kitchen.attachments.map((a) => a.fileName),
+      ['tile.png', 'diagram.svg', 'extra-swatch.jpg']
+    );
+
+    for (const att of kitchen.attachments) {
+      const storedBlob = await getBlob(att.id);
+      assert.ok(storedBlob, `Expected stored blob for embedded attachment ${att.fileName}`);
+      assert.equal(storedBlob.size, att.size);
+    }
+
+    const standalonePdf = items.find((i) => i.kind === 'pdf');
+    assert.equal(standalonePdf.title, 'Statement 2026');
+    assert.equal(standalonePdf.attachment.extractedText, 'Standalone tax statement');
+  });
+
+  it('consolidates previously-imported standalone Notion images/PDFs into parent notes without losing blobs or Drive IDs', async () => {
+    const oldIso = '2026-06-01T10:00:00.000Z';
+    const imgBytes = new Uint8Array([137, 80, 78, 71, 42, 43, 44]);
+    const subImgBytes = new Uint8Array([255, 216, 255, 224, 55, 56]);
+    const looseImgBytes = new Uint8Array([137, 80, 78, 71, 99]);
+
+    await putItem({
+      id: 'note-kitchen',
+      kind: 'note',
+      title: 'Kitchen Remodel',
+      folder: 'Home',
+      body: 'Countertop ideas\nAttachment: tile.png',
+      createdAt: oldIso,
+      updatedAt: oldIso,
+      dirty: false,
+      source: 'drive',
+    });
+
+    // Standalone image referenced by `Attachment: tile.png`
+    await putItem({
+      id: 'old-standalone-1',
+      kind: 'image',
+      title: 'tile',
+      folder: 'Home/Kitchen Remodel',
+      attachment: {
+        fileName: 'tile.png',
+        mimeType: 'image/png',
+        size: imgBytes.byteLength,
+        driveFileId: 'drv-shared-tile-1',
+        extractedText: '',
+      },
+      createdAt: oldIso,
+      updatedAt: oldIso,
+      dirty: false,
+      source: 'drive',
+    });
+    await putBlob('old-standalone-1', new Blob([imgBytes], { type: 'image/png' }));
+
+    // Second standalone image sitting in exact Notion page subfolder `Home/Kitchen Remodel`
+    await putItem({
+      id: 'old-standalone-2',
+      kind: 'image',
+      title: 'paint',
+      folder: 'Home/Kitchen Remodel',
+      attachment: {
+        fileName: 'paint.jpg',
+        mimeType: 'image/jpeg',
+        size: subImgBytes.byteLength,
+        driveFileId: 'drv-shared-paint-2',
+        extractedText: '',
+      },
+      createdAt: oldIso,
+      updatedAt: oldIso,
+      dirty: false,
+      source: 'drive',
+    });
+    await putBlob('old-standalone-2', new Blob([subImgBytes], { type: 'image/jpeg' }));
+
+    // Unrelated standalone image in default folder `Home` must remain standalone
+    await putItem({
+      id: 'unrelated-standalone',
+      kind: 'image',
+      title: 'Meter Photo',
+      folder: 'Home',
+      attachment: {
+        fileName: 'meter.png',
+        mimeType: 'image/png',
+        size: looseImgBytes.byteLength,
+        driveFileId: 'drv-meter-3',
+        extractedText: '',
+      },
+      createdAt: oldIso,
+      updatedAt: oldIso,
+      dirty: false,
+      source: 'drive',
+    });
+    await putBlob('unrelated-standalone', new Blob([looseImgBytes], { type: 'image/png' }));
+
+    const result = await consolidateOrphanNotionAttachments();
+    assert.equal(result.embeddedCount, 2);
+    assert.equal(result.updatedNotes, 1);
+
+    const updatedNote = await getItem('note-kitchen');
+    assert.equal(updatedNote.dirty, true);
+    assert.ok(Date.parse(updatedNote.updatedAt) > Date.parse(oldIso));
+    assert.equal(updatedNote.attachments.length, 2);
+    assert.deepEqual(
+      updatedNote.attachments.map((a) => a.fileName),
+      ['tile.png', 'paint.jpg']
+    );
+    assert.deepEqual(
+      updatedNote.attachments.map((a) => a.driveFileId),
+      ['drv-shared-tile-1', 'drv-shared-paint-2']
+    );
+
+    for (const att of updatedNote.attachments) {
+      const blob = await getBlob(att.id);
+      assert.ok(blob, `Blob should be preserved under new embedded id for ${att.fileName}`);
+    }
+
+    // Old standalone records removed & tombstoned WITHOUT driveFileId so Drive won't trash them
+    assert.equal(await getItem('old-standalone-1'), null);
+    assert.equal(await getItem('old-standalone-2'), null);
+    assert.ok(await getItem('unrelated-standalone'));
+
+    const tombs = await getAllTombstones();
+    assert.equal(tombs.length, 2);
+    assert.ok(tombs.every((t) => t.driveFileId === ''));
+
+    // Idempotent on second run
+    const second = await consolidateOrphanNotionAttachments();
+    assert.equal(second.embeddedCount, 0);
+    assert.equal(second.updatedNotes, 0);
+  });
+
+  it('does not trash a Drive attachment binary when its standalone item is consolidated into a parent note', async () => {
+    const drive = createMockDriveServer();
+    const rootFolder = drive.seedFile({
+      id: 'root-cons',
+      name: 'cdp-brain',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const attFolder = drive.seedFile({
+      id: 'att-cons',
+      name: 'attachments',
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: [rootFolder.id],
+    });
+    const sharedBinary = drive.seedFile({
+      id: 'drv-keep-alive',
+      name: 'tile.png',
+      mimeType: 'image/png',
+      parents: [attFolder.id],
+      content: new Uint8Array([137, 80, 78, 71, 7, 8, 9]),
+    });
+
+    const oldIso = '2026-06-01T10:00:00.000Z';
+    const remoteJson = drive.seedFile({
+      id: 'json-cons',
+      name: 'cdp-brain.json',
+      mimeType: 'application/json',
+      parents: [rootFolder.id],
+      content: JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: oldIso,
+        folders: ['Home'],
+        items: [
+          {
+            id: 'note-cons',
+            kind: 'note',
+            title: 'Kitchen Remodel',
+            folder: 'Home',
+            tags: [],
+            favourite: false,
+            body: 'Attachment: tile.png',
+            summary: 'Attachment: tile.png',
+            checklist: [],
+            attachment: null,
+            attachments: [],
+            createdAt: oldIso,
+            updatedAt: oldIso,
+          },
+          {
+            id: 'standalone-cons',
+            kind: 'image',
+            title: 'tile',
+            folder: 'Home/Kitchen Remodel',
+            tags: [],
+            favourite: false,
+            body: '',
+            summary: 'Image attachment',
+            checklist: [],
+            attachment: {
+              fileName: 'tile.png',
+              mimeType: 'image/png',
+              size: 7,
+              driveFileId: sharedBinary.id,
+              extractedText: '',
+            },
+            attachments: [],
+            createdAt: oldIso,
+            updatedAt: oldIso,
+          },
+        ],
+        tombstones: {},
+      }),
+    });
+
+    // First sync pulls both items onto the device
+    await syncWithGoogleDrive({
+      folderName: 'cdp-brain',
+      fetchImpl: drive.fetchImpl,
+      tokenOverride: 'test-token',
+    });
+    assert.equal((await getAllItems()).length, 2);
+
+    // Consolidate locally, then sync back to Drive
+    const cons = await consolidateOrphanNotionAttachments();
+    assert.equal(cons.embeddedCount, 1);
+
+    const syncRes = await syncWithGoogleDrive({
+      folderName: 'cdp-brain',
+      fetchImpl: drive.fetchImpl,
+      tokenOverride: 'test-token',
+    });
+    assert.equal(syncRes.trashed, 0);
+    assert.equal(drive.files.get(sharedBinary.id).trashed, false);
+
+    const updatedRemote = JSON.parse(drive.files.get(remoteJson.id).content);
+    assert.equal(updatedRemote.items.length, 1);
+    assert.equal(updatedRemote.items[0].id, 'note-cons');
+    assert.equal(updatedRemote.items[0].attachments.length, 1);
+    assert.equal(updatedRemote.items[0].attachments[0].driveFileId, sharedBinary.id);
+  });
+});
+
 
